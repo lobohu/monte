@@ -227,7 +227,7 @@ pub fn claim_predict_account(account: &str) -> Result<(), RuntimeBuildError> {
     let lower = account.trim().to_ascii_lowercase();
     claim_named(&format!("predict-account-{lower}"), |holder| {
         format!(
-            "Predict account {lower} is already trading under {holder}. Each strategy              needs its own wallet/account; stop the other first."
+            "Predict account {lower} is already trading under {holder}. Each strategy needs its own wallet/account; stop the other first."
         )
     })
 }

@@ -141,9 +141,8 @@ pub fn read_predict_wallet_balances(
         let position_id = match params.position_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(pid) => pid.to_owned(),
             None => {
-                let http = crate::predict::rest_client()?;
                 let defs = crate::predict::fetch_definitions(
-                    &http,
+                    rest.http(),
                     &base_url,
                     rest.api_key_header(),
                     &[crate::predict::MarketId { market_id: params.market_id }],
@@ -290,12 +289,19 @@ pub(crate) fn connect_predict_live_venue_with_limits(
     )
 }
 
+const MAX_PREDICT_SALT: u128 = (1u128 << 63) - 1;
+
 fn initial_salt() -> u128 {
+    let mut buf = [0u8; 8];
+    if getrandom::fill(&mut buf).is_ok() {
+        let rand63 = u64::from_be_bytes(buf) & ((1u64 << 63) - 1);
+        return u128::from(rand63).max(1);
+    }
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(1);
-    (now_ms & 0x0000_FFFF_FFFF_FFFF).max(1)
+    (now_ms & MAX_PREDICT_SALT).max(1)
 }
 
 struct PredictStartupCleaner<'a> {
@@ -675,7 +681,11 @@ impl PredictWorker {
         }
 
         let salt = self.next_salt;
-        self.next_salt = self.next_salt.wrapping_add(1).max(1);
+        self.next_salt = if self.next_salt >= MAX_PREDICT_SALT {
+            1
+        } else {
+            self.next_salt + 1
+        };
         let unsigned = UnsignedPredictOrder {
             salt,
             maker: self.signer.maker_address(),
@@ -821,14 +831,14 @@ impl PredictWorker {
 
         for req in &reqs {
             let id = &req.internal_order_id;
-            if let Some(vid) = self
-                .tracker
-                .venue_id_for(id)
-                .or_else(|| req.venue_order_id.as_ref().map(|v| v.as_str().to_owned()))
-            {
+            if let Some(vid) = self.tracker.open_venue_id_for(id) {
                 venue_ids.push((id.clone(), vid));
-            } else if let Some(hash) = self.tracker.order_hash_for(id) {
-                hashes.push((id.clone(), hash));
+            } else if let Some(hash) = self.tracker.open_order_hash_for(id) {
+                if let Some(vid) = req.venue_order_id.as_ref() {
+                    venue_ids.push((id.clone(), vid.as_str().to_owned()));
+                } else {
+                    hashes.push((id.clone(), hash));
+                }
             } else {
                 untrackable.push(id.clone());
             }

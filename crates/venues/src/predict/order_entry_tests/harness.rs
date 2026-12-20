@@ -54,8 +54,6 @@ pub(super) struct FakeActivityRecord {
     pub shares_wei: String,
     pub price_wei: String,
     pub fee_wei: String,
-    pub is_maker: bool,
-    pub timestamp_ms: i64,
 }
 
 pub(super) struct FakePredictState {
@@ -350,10 +348,10 @@ fn route_http(
     let expected_auth = format!("Bearer {}", st.current_jwt);
     if st.force_401_once {
         st.force_401_once = false;
-        return (401, r#"{"message":"jwt expired"}"#.to_owned());
+        return (401, r#"{"success":false,"code":401,"error":"unauthorized","message":"jwt expired","timestamp":"2026-12-20T00:00:00Z"}"#.to_owned());
     }
     if headers.get("authorization").map(String::as_str) != Some(expected_auth.as_str()) {
-        return (401, r#"{"message":"unauthorized"}"#.to_owned());
+        return (401, r#"{"success":false,"code":401,"error":"unauthorized","message":"unauthorized","timestamp":"2026-12-20T00:00:00Z"}"#.to_owned());
     }
 
     if method == "POST" && path == "/v2/orders" {
@@ -372,7 +370,7 @@ fn route_http(
                     st.orders_by_hash.insert(rec.order_hash.clone(), rec);
                 }
             }
-            return (code, format!(r#"{{"message":"{msg}"}}"#));
+            return (code, format!(r#"{{"success":false,"code":{code},"error":"bad_request","message":"{msg}","timestamp":"2026-12-20T00:00:00Z"}}"#));
         }
         let hash = extract_json_string(body, "hash").unwrap_or_else(|| "0x00".to_owned());
         st.next_order_id += 1;
@@ -388,7 +386,7 @@ fn route_http(
         return (
             201,
             format!(
-                r#"{{"success":true,"orderId":"{id}","orderHash":"{hash}","status":"OPEN"}}"#
+                r#"{{"success":true,"data":{{"orderId":"{id}","orderHash":"{hash}"}}}}"#
             ),
         );
     }
@@ -494,7 +492,7 @@ fn route_http(
             .iter()
             .map(|o| {
                 format!(
-                    r#"{{"id":"{}","marketId":{},"orderHash":"{}","status":"{}"}}"#,
+                    r#"{{"id":"{}","marketId":{},"hash":"{}","status":"{}"}}"#,
                     o.id, o.market_id, o.order_hash, o.status
                 )
             })
@@ -511,12 +509,12 @@ fn route_http(
             return (
                 200,
                 format!(
-                    r#"{{"success":true,"data":{{"id":"{}","marketId":{},"orderHash":"{}","status":"{}"}}}}"#,
+                    r#"{{"success":true,"data":{{"id":"{}","marketId":{},"hash":"{}","status":"{}"}}}}"#,
                     rec.id, rec.market_id, rec.order_hash, rec.status
                 ),
             );
         }
-        return (404, r#"{"message":"order not found"}"#.to_owned());
+        return (404, r#"{"success":false,"code":404,"error":"not_found","message":"order not found","timestamp":"2026-12-20T00:00:00Z"}"#.to_owned());
     }
 
     if method == "GET" && path.starts_with("/v2/account/activity") {
@@ -525,16 +523,13 @@ fn route_http(
             .iter()
             .map(|a| {
                 format!(
-                    r#"{{"id":"{}","eventType":"MATCH_SUCCESS","marketId":{},"orderId":"{}","orderHash":"{}","settlementId":"{}","timestampMs":{},"fill":{{"sharesWei":"{}","priceWei":"{}","isMaker":{}}},"fee":{{"amountWei":"{}","type":"COLLATERAL"}}}}"#,
+                    r#"{{"name":"MATCH_SUCCESS","createdAt":"2026-12-20T00:00:01Z","transactionHash":"{}","marketId":{},"positionId":"{TEST_POSITION_ID}","orderId":"{}","orderHash":"{}","amount":"{}","price":"{}","fee":"{}"}}"#,
                     a.settlement_id,
                     a.market_id,
                     a.order_id,
                     a.order_hash,
-                    a.settlement_id,
-                    a.timestamp_ms,
                     a.shares_wei,
                     a.price_wei,
-                    a.is_maker,
                     a.fee_wei,
                 )
             })
@@ -550,7 +545,7 @@ fn route_http(
         return (
             200,
             format!(
-                r#"{{"success":true,"data":[{{"marketId":{TEST_MARKET_ID},"positionId":"{TEST_POSITION_ID}","amountWei":"{wei}"}}]}}"#
+                r#"{{"success":true,"data":[{{"id":"pos-up","market":{{"id":{TEST_MARKET_ID}}},"outcome":{{"name":"Up","indexSet":1,"positionId":"{TEST_POSITION_ID}","onChainId":"{TEST_POSITION_ID}"}},"amount":"{wei}"}},{{"id":"pos-down","market":{{"id":{TEST_MARKET_ID}}},"outcome":{{"name":"Down","indexSet":2,"positionId":"2000000000000000000","onChainId":"2000000000000000000"}},"amount":"999000000000000000000"}}]}}"#
             ),
         );
     }

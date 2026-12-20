@@ -249,7 +249,9 @@ pub struct WirePredictOrder {
     pub side: u8,
     pub expiration: u64,
     pub signature: String,
-    pub builder: String,
+    /// Omitted when signing `ZERO_BUILDER` per Predict V2 `order-signing` spec.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builder: Option<String>,
     pub hash: String,
 }
 
@@ -478,7 +480,7 @@ impl PredictSigner {
             side: order.side.as_u8(),
             expiration: order.expiration,
             signature: signature_hex.clone(),
-            builder: builder_hex.to_owned(),
+            builder: (order.builder != ZERO_BUILDER).then(|| builder_hex.to_owned()),
             hash: order_hash_hex.clone(),
         };
         Ok(SignedPredictOrder {
@@ -671,7 +673,7 @@ mod tests {
             side: 0,
             expiration: 1_800_000_000,
             signature: "0x00".into(),
-            builder: encode_hex_prefixed(&ZERO_BUILDER),
+            builder: None,
             hash: encode_hex_prefixed(&[0u8; 32]),
         };
 
@@ -684,12 +686,15 @@ mod tests {
         );
         let gtd_json = serde_json::to_string(&gtd).unwrap();
         assert!(gtd_json.contains("\"isPostOnly\":true"));
+        assert!(!gtd_json.contains("\"builder\""));
         assert!(!gtd_json.contains("slippageBps"));
         assert!(!gtd_json.contains("isMinAmountOut"));
         assert!(!gtd_json.contains("reservedBalancePolicy"));
 
+        let mut attributed = dummy_wire;
+        attributed.builder = Some(encode_hex_prefixed(&[0x11; 32]));
         let ioc = PredictSigner::build_create_order_body(
-            dummy_wire,
+            attributed,
             400_000_000_000_000_000,
             PredictTimeInForce::Ioc,
             false,
@@ -697,6 +702,7 @@ mod tests {
         );
         let ioc_json = serde_json::to_string(&ioc).unwrap();
         assert!(!ioc_json.contains("isPostOnly"));
+        assert!(ioc_json.contains("\"builder\":\"0x1111"));
         assert!(ioc_json.contains("\"slippageBps\":0"));
         assert!(ioc_json.contains("\"isMinAmountOut\":false"));
     }

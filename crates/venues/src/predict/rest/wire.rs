@@ -1,6 +1,7 @@
 //! Typed REST wire models and `RejectReason` classifiers for Predict.fun
 //! (`PREDICT` protocol V2). Zero `serde_json::Value` / `json!()`.
 
+use super::super::units::parse_wei_u128;
 use monte_execution::RejectReason;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
@@ -110,6 +111,17 @@ where
 }
 
 #[derive(Deserialize)]
+struct StringOrU64Item(#[serde(deserialize_with = "deserialize_string_or_u64")] String);
+
+fn deserialize_vec_string_or_u64<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let items: Vec<StringOrU64Item> = Vec::deserialize(deserializer)?;
+    Ok(items.into_iter().map(|i| i.0).collect())
+}
+
+#[derive(Deserialize)]
 pub(super) struct Envelope<T> {
     #[serde(default)]
     #[allow(dead_code)]
@@ -136,24 +148,65 @@ pub(super) struct AuthTokenData {
     pub(super) token: String,
 }
 
-/// Top-level JSON response from `POST /v2/orders` (no `data` wrapper).
-#[derive(Clone, Debug, Deserialize)]
+/// Official `data` payload inside `POST /v2/orders` `201 Created` responses:
+/// `{ "success": true, "data": { "orderId": "...", "orderHash": "...", "removalLockedUntil": "..." } }`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateOrderResponseData {
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_u64")]
+    pub order_id: Option<String>,
+    #[serde(default, alias = "hash")]
+    pub order_hash: Option<String>,
+    #[serde(default)]
+    pub removal_locked_until: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// Response from `POST /v2/orders` (official `{ success, data: { orderId, orderHash } }`
+/// envelope, with defensive fallback to top-level fields).
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateOrderResponse {
     #[serde(default)]
     pub success: Option<bool>,
+    #[serde(default)]
+    pub data: Option<CreateOrderResponseData>,
     #[serde(default, deserialize_with = "deserialize_opt_string_or_u64")]
     pub order_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "hash")]
     pub order_hash: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
-    pub code: Option<String>,
+    pub code: Option<u16>,
     #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+impl CreateOrderResponse {
+    pub fn resolved_order_id(&self) -> Option<&str> {
+        self.data
+            .as_ref()
+            .and_then(|d| d.order_id.as_deref())
+            .or(self.order_id.as_deref())
+    }
+
+    pub fn resolved_order_hash(&self) -> Option<&str> {
+        self.data
+            .as_ref()
+            .and_then(|d| d.order_hash.as_deref())
+            .or(self.order_hash.as_deref())
+    }
+
+    pub fn resolved_status(&self) -> Option<&str> {
+        self.data
+            .as_ref()
+            .and_then(|d| d.status.as_deref())
+            .or(self.status.as_deref())
+    }
 }
 
 #[derive(Serialize)]
@@ -172,13 +225,13 @@ pub(super) struct RemoveByHashBody<'a> {
 pub struct RemoveOrdersResponse {
     #[serde(default)]
     pub success: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_string_or_u64")]
     pub removed: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_string_or_u64")]
     pub noop: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_string_or_u64")]
     pub rejected: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_string_or_u64")]
     pub pending: Vec<String>,
 }
 
@@ -206,7 +259,7 @@ pub struct RestOrderInner {
     pub side: Option<u8>,
 }
 
-/// Order record returned by `GET /v2/orders` or `GET /v2/orders/{hash}`.
+/// Official `OrderState` record returned by `GET /v2/orders` or `GET /v2/orders/{hash}`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestOrder {
@@ -214,14 +267,20 @@ pub struct RestOrder {
     pub id: String,
     #[serde(default)]
     pub market_id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "hash")]
     pub order_hash: Option<String>,
     #[serde(default)]
+    pub position_id: Option<String>,
+    #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
+    pub status_reason: Option<String>,
     #[serde(default)]
     pub amount: Option<String>,
     #[serde(default)]
     pub amount_filled: Option<String>,
+    #[serde(default)]
+    pub amount_remaining: Option<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
     #[serde(default)]
@@ -255,18 +314,64 @@ impl RestOrder {
             Some("EXPIRED")
         )
     }
+
+    pub fn is_invalidated(&self) -> bool {
+        matches!(
+            self.status.as_deref().map(str::to_ascii_uppercase).as_deref(),
+            Some("INVALIDATED")
+        )
+    }
+
+    pub fn amount_filled_wei(&self) -> Option<u128> {
+        self.amount_filled
+            .as_deref()
+            .and_then(|raw| parse_wei_u128(raw).ok())
+    }
+}
+
+/// Official `GET /v2/account/activity` `fee` is a wei string (USDT wei), while
+/// defensive compatibility also supports `{ amountWei, type }`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum RestActivityFee {
+    Wei(String),
+    Object(RestFeeAmount),
+}
+
+impl RestActivityFee {
+    pub fn amount_wei(&self) -> Option<&str> {
+        match self {
+            Self::Wei(s) => Some(s.as_str()),
+            Self::Object(obj) => obj.amount_wei.as_deref(),
+        }
+    }
+
+    pub fn fee_type(&self) -> Option<&str> {
+        match self {
+            Self::Wei(_) => Some("COLLATERAL"),
+            Self::Object(obj) => obj.fee_type.as_deref(),
+        }
+    }
 }
 
 /// One settled trade activity item from `GET /v2/account/activity?eventTypes=MATCH_SUCCESS`.
+///
+/// Official V2 `ActivityEvent` fields: `name`, `createdAt`, `transactionHash`,
+/// `marketId`, `positionId`, `orderId`, `orderHash`, `amount`, `price`,
+/// `collateralAmount`, `fee` (wei string).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestActivity {
     #[serde(default, deserialize_with = "deserialize_opt_string_or_u64")]
     pub id: Option<String>,
     #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub event_type: Option<String>,
     #[serde(default)]
     pub market_id: Option<u64>,
+    #[serde(default)]
+    pub position_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_string_or_u64")]
     pub order_id: Option<String>,
     #[serde(default)]
@@ -275,6 +380,12 @@ pub struct RestActivity {
     pub settlement_id: Option<String>,
     #[serde(default)]
     pub transaction_hash: Option<String>,
+    #[serde(default)]
+    pub amount: Option<String>,
+    #[serde(default)]
+    pub price: Option<String>,
+    #[serde(default)]
+    pub collateral_amount: Option<String>,
     #[serde(default)]
     pub shares_wei: Option<String>,
     #[serde(default)]
@@ -286,7 +397,7 @@ pub struct RestActivity {
     #[serde(default)]
     pub fill: Option<RestFillAmounts>,
     #[serde(default)]
-    pub fee: Option<RestFeeAmount>,
+    pub fee: Option<RestActivityFee>,
     #[serde(default)]
     pub side: Option<String>,
     #[serde(default)]
@@ -297,14 +408,58 @@ pub struct RestActivity {
     pub created_at: Option<String>,
 }
 
+impl RestActivity {
+    pub fn is_match_success(&self) -> bool {
+        match self.name.as_deref().or(self.event_type.as_deref()) {
+            Some(ev) => ev.eq_ignore_ascii_case("MATCH_SUCCESS"),
+            None => true,
+        }
+    }
+
+    pub fn resolved_shares_wei(&self) -> Option<&str> {
+        self.fill
+            .as_ref()
+            .and_then(|f| f.shares_wei.as_deref())
+            .or(self.amount.as_deref())
+            .or(self.shares_wei.as_deref())
+            .or(self.amount_wei.as_deref())
+    }
+
+    pub fn resolved_price_wei(&self) -> Option<&str> {
+        self.fill
+            .as_ref()
+            .and_then(|f| f.price_wei.as_deref())
+            .or(self.price.as_deref())
+            .or(self.price_wei.as_deref())
+    }
+
+    pub fn resolved_collateral_wei(&self) -> Option<&str> {
+        self.fill
+            .as_ref()
+            .and_then(|f| f.collateral_wei.as_deref())
+            .or(self.collateral_amount.as_deref())
+    }
+
+    pub fn resolved_fee_wei(&self) -> Option<&str> {
+        self.fee
+            .as_ref()
+            .and_then(RestActivityFee::amount_wei)
+            .or(self.fee_wei.as_deref())
+    }
+
+    pub fn resolved_fee_type(&self) -> Option<&str> {
+        self.fee.as_ref().and_then(RestActivityFee::fee_type)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestFillAmounts {
-    #[serde(default)]
+    #[serde(default, alias = "executedSizeWei")]
     pub shares_wei: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "executedValueWei")]
     pub collateral_wei: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "executedPriceWei")]
     pub price_wei: Option<String>,
     #[serde(default)]
     pub is_maker: Option<bool>,
@@ -319,7 +474,7 @@ pub struct RestFeeAmount {
     pub fee_type: Option<String>,
 }
 
-/// Position entry from `GET /v1/positions`.
+/// Official `PositionData` entry from `GET /v1/positions`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestPosition {
@@ -370,14 +525,17 @@ impl RestPosition {
     }
 }
 
+/// Official Predict `ErrorResponse`: `code` is `uint16` HTTP status, `error` is
+/// the machine-readable `ErrorCode`, and `message` is human-readable detail.
 #[derive(Deserialize)]
 struct ErrorBody {
     #[serde(default)]
-    message: Option<String>,
+    #[allow(dead_code)]
+    code: Option<u16>,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
-    code: Option<String>,
+    message: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -410,29 +568,38 @@ pub(super) struct JsonRpcErrorObj {
 
 /// Whether an HTTP status on `POST /v2/orders` proves the order did NOT land.
 pub fn is_definitive_submit_reject(status: Option<u16>) -> bool {
-    matches!(status, Some(400 | 401 | 403 | 404 | 409 | 422 | 429))
+    matches!(status, Some(400 | 401 | 403 | 404 | 409 | 410 | 422 | 429))
 }
 
-/// Classify a `POST /v2/orders` refusal into a specific [`RejectReason`].
+/// Classify a `POST /v2/orders` or `orderNotAccepted` refusal into a specific
+/// [`RejectReason`], matching Predict's official `ErrorCode` enum and WS reasons.
 pub fn classify_submit_reject(status: Option<u16>, message: &str) -> RejectReason {
     let lower = message.to_ascii_lowercase();
     if status == Some(429)
+        || lower.contains("too_many_requests")
         || lower.contains("rate limit")
         || lower.contains("too many requests")
     {
         return RejectReason::RateLimited(message.to_owned());
     }
-    if lower.contains("post only")
+    if lower.contains("rejectedpostonly")
+        || lower.contains("rejected_post_only")
+        || lower.contains("post only")
         || lower.contains("post_only")
         || lower.contains("postonly")
         || lower.contains("would cross")
         || lower.contains("crosses")
         || lower.contains("immediate match")
         || lower.contains("self trade")
+        || lower.contains("self_trade")
     {
         return RejectReason::PostOnlyWouldCross(message.to_owned());
     }
-    if lower.contains("tick")
+    if lower.contains("create_order_price_precision_too_high")
+        || lower.contains("create_order_price_out_of_range")
+        || lower.contains("create_order_price_field_zero")
+        || lower.contains("create_order_price_field_precision_invalid")
+        || lower.contains("tick")
         || lower.contains("invalid price")
         || lower.contains("price precision")
         || lower.contains("decimalprecision")
@@ -440,7 +607,8 @@ pub fn classify_submit_reject(status: Option<u16>, message: &str) -> RejectReaso
     {
         return RejectReason::InvalidPrice(message.to_owned());
     }
-    if lower.contains("minimum value")
+    if lower.contains("create_order_min_order_value_not_met")
+        || lower.contains("minimum value")
         || lower.contains("min value")
         || lower.contains("min notional")
         || lower.contains("minimum notional")
@@ -449,7 +617,9 @@ pub fn classify_submit_reject(status: Option<u16>, message: &str) -> RejectReaso
     {
         return RejectReason::BelowMinimumValue(message.to_owned());
     }
-    if lower.contains("invalid size")
+    if lower.contains("create_order_min_order_size_not_met")
+        || lower.contains("create_order_amount_field_zero")
+        || lower.contains("invalid size")
         || lower.contains("invalid quantity")
         || lower.contains("minimum size")
         || lower.contains("min size")
@@ -459,6 +629,9 @@ pub fn classify_submit_reject(status: Option<u16>, message: &str) -> RejectReaso
         return RejectReason::InvalidSize(message.to_owned());
     }
     if matches!(status, Some(400 | 422))
+        || lower.contains("create_order_")
+        || lower.contains("nomarketmatch")
+        || lower.contains("rejectedduplicate")
         || lower.contains("invalid order")
         || lower.contains("invalid signature")
         || lower.contains("expiration")
@@ -476,6 +649,7 @@ pub fn classify_submit_reject(status: Option<u16>, message: &str) -> RejectReaso
 pub fn classify_cancel_reject(status: Option<u16>, message: &str) -> RejectReason {
     let lower = message.to_ascii_lowercase();
     if status == Some(429)
+        || lower.contains("too_many_requests")
         || lower.contains("rate limit")
         || lower.contains("too many requests")
     {
@@ -485,6 +659,7 @@ pub fn classify_cancel_reject(status: Option<u16>, message: &str) -> RejectReaso
         return RejectReason::OrderAlreadyFilled;
     }
     if status == Some(404)
+        || lower.contains("not_found")
         || lower.contains("not found")
         || lower.contains("not live")
         || lower.contains("not open")
@@ -500,10 +675,15 @@ pub fn classify_cancel_reject(status: Option<u16>, message: &str) -> RejectReaso
 
 pub(super) fn extract_error_detail(body: &str) -> String {
     if let Ok(parsed) = serde_json::from_str::<ErrorBody>(body) {
-        if let Some(detail) = parsed.message.or(parsed.error).or(parsed.code)
-            && !detail.trim().is_empty()
-        {
-            return truncate_error_body(&detail);
+        let code = parsed.error.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let msg = parsed.message.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        match (code, msg) {
+            (Some(c), Some(m)) if !m.eq_ignore_ascii_case(c) => {
+                return truncate_error_body(&format!("{c}: {m}"));
+            }
+            (Some(c), _) => return truncate_error_body(c),
+            (None, Some(m)) => return truncate_error_body(m),
+            (None, None) => {}
         }
     }
     truncate_error_body(body)

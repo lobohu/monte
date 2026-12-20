@@ -107,6 +107,12 @@ pub(crate) fn validate_predict_venue(
                 "must be strictly between 0 and 1",
             ));
         }
+        Some(v) if !(1u32..=6).any(|p| ((1.0 / 10f64.powi(p as i32)) - v).abs() <= 1e-12) => {
+            errors.push(ValidationError::new(
+                "venue.tick_size",
+                "must be a Predict decimalPrecision tick (10^-p for p in 1..=6)",
+            ));
+        }
         Some(_) => {}
     }
     let wallet_type = venue.wallet_type.unwrap_or_default();

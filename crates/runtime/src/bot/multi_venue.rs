@@ -677,14 +677,21 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                 signer_addr
             }
             VenueConfig::Predict(p) => {
-                let priv_key = strategy_key::from_env_named(venue.private_key_env())
-                    .map_err(|error| CliError::Live(format!("Predict: {error}")))?;
-                let signer_addr = strategy_key::address(&priv_key)
+                let priv_key = zeroize::Zeroizing::new(
+                    strategy_key::from_env_named(venue.private_key_env())
+                        .map_err(|error| CliError::Live(format!("Predict: {error}")))?,
+                );
+                let signer_addr = strategy_key::address(priv_key.as_str())
                     .map_err(|error| CliError::Live(format!("Predict: {error}")))?;
                 if !p.is_testnet() {
-                    let api_key = strategy_key::from_env_named(p.api_key_env())
-                        .map_err(|error| CliError::Live(format!("Predict: {error}")))?;
-                    let api_fp = format!("predict:api:{}", strategy_key::api_key_fingerprint(&api_key));
+                    let api_key = zeroize::Zeroizing::new(
+                        strategy_key::from_env_named(p.api_key_env())
+                            .map_err(|error| CliError::Live(format!("Predict: {error}")))?,
+                    );
+                    let api_fp = format!(
+                        "predict:api:{}",
+                        strategy_key::api_key_fingerprint(api_key.as_str())
+                    );
                     by_address.entry(api_fp).or_default().push(venue);
                 }
                 let effective_account = p

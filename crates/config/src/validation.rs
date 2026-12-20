@@ -1216,6 +1216,47 @@ fn validate_separate_signing_keys(
         },
         errors,
     );
+    let mut predict_accounts: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, venue) in venues.iter().enumerate() {
+        if let VenueConfig::Predict(p) = venue
+            && let Some(addr) = p
+                .predict_account_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            predict_accounts
+                .entry(addr.to_ascii_lowercase())
+                .or_default()
+                .push(index);
+        }
+    }
+    for (addr, indices) in predict_accounts {
+        if indices.len() <= 1 {
+            continue;
+        }
+        let paths = indices
+            .iter()
+            .map(|index| {
+                if listed_venues {
+                    format!("venues[{index}].predict_account_address")
+                } else {
+                    "venue.predict_account_address".to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        errors.push(ValidationError::new(
+            if listed_venues {
+                format!("venues[{}].predict_account_address", indices[0])
+            } else {
+                "venue.predict_account_address".to_owned()
+            },
+            format!(
+                "{paths} all use Predict account {addr}; give each Predict venue its own wallet/account"
+            ),
+        ));
+    }
     crate::venues::bitget::validate_bitget_multi_venue(venues, listed_venues, errors);
     crate::venues::qfex::validate_qfex_multi_venue(venues, listed_venues, errors);
     crate::venues::kalshi::validate_kalshi_multi_venue(venues, listed_venues, errors);

@@ -1,5 +1,5 @@
 //! Typed Private WebSocket wire models and parser for Predict.fun
-//! (`predictWalletEvents/<JWT>`, `heartbeat`, `system.reconnect`).
+//! (`predictWalletEvents/<JWT>`, `heartbeat`, `system` reconnect notice).
 //! Zero `serde_json::Value` / `json!()`.
 
 use super::super::rest::deserialize_opt_string_or_u64;
@@ -50,8 +50,9 @@ struct RawWsEnvelope<'a> {
     msg_type: Option<&'a str>,
     #[serde(default)]
     topic: Option<&'a str>,
+    /// Server echoes `-1` when it cannot parse a client frame.
     #[serde(default)]
-    request_id: Option<u64>,
+    request_id: Option<i64>,
     #[serde(default)]
     success: Option<bool>,
     #[serde(borrow, default)]
@@ -68,16 +69,19 @@ struct RawWsError {
     code: Option<String>,
 }
 
-/// Exact 1e18-wei fill fields from `predictWalletEvents` (`fill.*`).
+/// Exact 1e18-wei `Fill` fields from `predictWalletEvents` (`fill.*`).
+///
+/// Official Predict WS schema: `executedSizeWei`, `executedPriceWei`,
+/// `executedValueWei` (aliases retained defensively).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WsFillData {
-    #[serde(default)]
-    pub shares_wei: Option<String>,
-    #[serde(default)]
-    pub collateral_wei: Option<String>,
-    #[serde(default)]
-    pub price_wei: Option<String>,
+    #[serde(default, alias = "sharesWei")]
+    pub executed_size_wei: Option<String>,
+    #[serde(default, alias = "collateralWei")]
+    pub executed_value_wei: Option<String>,
+    #[serde(default, alias = "priceWei")]
+    pub executed_price_wei: Option<String>,
     #[serde(default)]
     pub is_maker: Option<bool>,
     #[serde(default)]
@@ -94,6 +98,19 @@ pub struct WsFeeData {
     pub fee_type: Option<String>,
 }
 
+/// Minimal typed `details` metadata inside `predictWalletEvents` (only IDs/enums
+/// are read; rounded display strings in `details.*` are never used for fill math).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsOrderDetails {
+    #[serde(default)]
+    pub market_id: Option<u64>,
+    #[serde(default)]
+    pub outcome_index: Option<u32>,
+    #[serde(default)]
+    pub quote_type: Option<String>,
+}
+
 /// Typed `data` payload for `predictWalletEvents/<JWT>`.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,9 +124,15 @@ pub struct WalletEventPayload {
     #[serde(default)]
     pub market_id: Option<u64>,
     #[serde(default)]
+    pub details: Option<WsOrderDetails>,
+    #[serde(default)]
     pub settlement_id: Option<String>,
     #[serde(default)]
     pub transaction_hash: Option<String>,
+    #[serde(default)]
+    pub is_maker: Option<bool>,
+    #[serde(default)]
+    pub kind: Option<String>,
     #[serde(default)]
     pub timestamp: Option<i64>,
     #[serde(default)]
@@ -129,6 +152,11 @@ pub struct WalletEventPayload {
 }
 
 impl WalletEventPayload {
+    pub fn resolved_market_id(&self) -> Option<u64> {
+        self.market_id
+            .or_else(|| self.details.as_ref().and_then(|d| d.market_id))
+    }
+
     pub fn venue_ts_ns(&self) -> Option<Timestamp> {
         let ms = self.timestamp_ms.or(self.timestamp);
         if let Some(raw) = ms {
@@ -152,7 +180,7 @@ pub enum PredictWsFrame {
     Heartbeat(i64),
     SystemReconnect,
     SubscribeResponse {
-        request_id: Option<u64>,
+        request_id: Option<i64>,
         success: bool,
         error: Option<String>,
     },
@@ -190,7 +218,9 @@ pub fn parse_ws_frame(text: &str) -> Result<PredictWsFrame, String> {
                     .map_err(|e| format!("invalid Predict WS heartbeat data: {e}"))?;
                 Ok(PredictWsFrame::Heartbeat(ts))
             }
-            Some("system.reconnect") => Ok(PredictWsFrame::SystemReconnect),
+            // Official Predict reconnect notice uses topic `"system"` with
+            // `data: { "event": "reconnect", ... }`.
+            Some("system") | Some("system.reconnect") => Ok(PredictWsFrame::SystemReconnect),
             Some(topic) if topic.starts_with("predictWalletEvents/") => {
                 let raw = env
                     .data
@@ -205,15 +235,16 @@ pub fn parse_ws_frame(text: &str) -> Result<PredictWsFrame, String> {
     }
 }
 
-
 pub(super) fn normalize_epoch_to_ns(raw: i64) -> Option<Timestamp> {
     let v = u64::try_from(raw).ok()?;
     if v == 0 {
         return None;
     }
-    if v > 1_000_000_000_000_000 {
+    if v >= 1_000_000_000_000_000_000 {
         Some(v)
-    } else if v > 1_000_000_000_000 {
+    } else if v >= 1_000_000_000_000_000 {
+        v.checked_mul(1_000)
+    } else if v >= 1_000_000_000_000 {
         v.checked_mul(1_000_000)
     } else {
         v.checked_mul(1_000_000_000)
@@ -226,4 +257,3 @@ pub(super) fn parse_rfc3339_to_ns(raw: &str) -> Option<Timestamp> {
         .and_then(|dt| dt.timestamp_nanos_opt())
         .and_then(|ns| u64::try_from(ns).ok())
 }
-

@@ -30,7 +30,7 @@ Live trading on Predict.fun (`PREDICT` protocol V2) binary prediction-market out
 
 ## Orders
 
-- **Submission (`POST /v2/orders`):** Every order is locally validated against tick alignment, `0.01`-share grid, exact `10^18` divisibility, and minimum notional/size before signing (local failures return `InvalidPrice`, `InvalidSize`, `BelowMinimumValue`, or `InvalidOrder` with default timing). Signed orders use the 8-field `PREDICT` V2 EIP-712 `Order` struct (`salt, maker, positionId, makerAmount, takerAmount, side, expiration, builder`). For `GTD`, `isPostOnly` is included and `slippageBps` / `isMinAmountOut` / `reservedBalancePolicy` are omitted; for `IOC` / `FOK`, `isPostOnly` is omitted and `slippageBps: 0` / `isMinAmountOut: false` are sent.
+- **Submission (`POST /v2/orders`):** Every order is locally validated against tick alignment, `0.01`-share grid, exact `10^18` divisibility, and minimum notional/size before signing (local failures return `InvalidPrice`, `InvalidSize`, `BelowMinimumValue`, or `InvalidOrder` with default timing). Signed orders use the 8-field `PREDICT` V2 EIP-712 `Order` struct (`salt, maker, positionId, makerAmount, takerAmount, side, expiration, builder`). When `builder_code` is zero (`0x00..00`), `builder` is omitted from the JSON wire payload per Predict's `order-signing` spec while still signed into EIP-712. For `GTD`, `isPostOnly` is included and `slippageBps` / `isMinAmountOut` / `reservedBalancePolicy` are omitted; for `IOC` / `FOK`, `isPostOnly` is omitted and `slippageBps: 0` / `isMinAmountOut: false` are sent.
 - **Wallet signing modes:**
   - `eoa` (default): 65-byte ECDSA `r || s || v` (`v ∈ {27, 28}`) signed directly over the EIP-712 order digest (and EIP-191 `personal_sign` for `/v1/auth`).
   - `predict_account`: 86-byte ZeroDev Kernel v0.3.1 EIP-1271 signature `0x01 || ECDSA_VALIDATOR(20B) || sig65` over `personal_sign(keccak256(0x1901 || kernel_domain_sep || keccak256(KERNEL_TYPEHASH || hash)))`.
@@ -39,7 +39,7 @@ Live trading on Predict.fun (`PREDICT` protocol V2) binary prediction-market out
 
 ## Fills and Fees
 
-- **Fills:** Confirmed fills arrive via `predictWalletEvents/<JWT>` `orderTransactionSuccess` events and are reconciled on reconnect from `GET /v2/account/activity?eventTypes=MATCH_SUCCESS`. Both paths parse exact 1e18-wei `fill.sharesWei`, `fill.priceWei` (falling back to `collateralWei / sharesWei`), and `fee.amountWei` — approximate `details.*` fields are never used. Fills are deduplicated by `settlementId` / `transactionHash`.
+- **Fills:** Confirmed fills arrive via `predictWalletEvents/<JWT>` `orderTransactionSuccess` events and are reconciled on reconnect from `GET /v2/account/activity?eventTypes=MATCH_SUCCESS`. WS events parse exact 1e18-wei `fill.executedSizeWei`, `fill.executedPriceWei` (falling back to `executedValueWei / executedSizeWei`), top-level `isMaker`, and `fee.amountWei`; REST `MATCH_SUCCESS` activity parses exact wei `amount`, `price`, and `fee` (USDT wei) — approximate `details.*` display strings are never used. Fills are deduplicated per order across WS (`settlementId`) and REST (`transactionHash`).
 - **Fees:** Maker orders pay 0 bps; taker orders pay market-specific fees reported per fill in `fee.amountWei` (`COLLATERAL` USDT or `SHARES` converted at fill price). Because `fills_report_fees: true`, `maker_fee_bps` and `taker_fee_bps` are forbidden in live `runtime.json` (while offline simulations specify `fees_bps` explicitly because `default_fee_bps` returns `None`).
 
 ## Position and Margin
@@ -67,7 +67,7 @@ Live trading on Predict.fun (`PREDICT` protocol V2) binary prediction-market out
 | HTTP 401 (JWT expired) | Transparently re-authenticates once via `/v1/auth/message` -> `/v1/auth` and retries |
 | Proactive JWT expiry (~20 h) | Worker timer refreshes JWT without blocking the strategy thread and reconnects Private WS on the fresh topic |
 | HTTP 5xx or transport timeout on `POST /v2/orders` | Triggers disconnect recovery; resolves exact outcome via `GET /v2/orders/{hash}` (404 -> `NotSent`, open -> cancel, filled -> reconcile via `MATCH_SUCCESS`) |
-| `system.reconnect`, WS close, or 45 s silence | Cancels own-market open orders, reconciles every open order (`GET /v2/orders/{hash}`) and fill (`GET /v2/account/activity`), waits for pending settlements, checks `GET /v1/positions` balance, then opens a fresh Private WS |
+| `system` reconnect notice, WS close, or 45 s silence | Cancels own-market open orders, reconciles every open order (`GET /v2/orders/{hash}`) and fill (`GET /v2/account/activity`), waits for pending settlements, checks `GET /v1/positions` balance, then opens a fresh Private WS |
 | Fill for unknown order or unexplained position balance drift | **Fatal** — latches venue unhealthy, cancels all open orders on the market, and stops the strategy |
 
 ## Timestamps

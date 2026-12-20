@@ -3598,6 +3598,11 @@ fn parses_and_validates_predict_venue_config() {
         ),
         (
             PREDICT_INSTRUMENT,
+            PREDICT_VENUE.replace("\"tick_size\": 0.01", "\"tick_size\": 0.05"),
+            "venue.tick_size: must be a Predict decimalPrecision tick",
+        ),
+        (
+            PREDICT_INSTRUMENT,
             format!("{PREDICT_VENUE},\n    \"wallet_type\": \"predict_account\""),
             "venue.predict_account_address: required when wallet_type is predict_account",
         ),

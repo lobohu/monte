@@ -56,8 +56,8 @@ impl PredictWorker {
 
         let reconnect_deadline = Instant::now() + self.limits.reconnect;
         let ws_url = self.ws_url.clone();
-        let api_key = self.rest.api_key_header().map(str::to_owned);
-        let jwt_str = jwt.as_str().to_owned();
+        let api_key = self.rest.api_key_header();
+        let jwt_ref = jwt.as_str();
 
         let socket = match retry_until_or_shutdown(
             reconnect_deadline,
@@ -65,7 +65,7 @@ impl PredictWorker {
             commands,
             output,
             VENUE_NAME,
-            || connect_and_subscribe_private_ws(&ws_url, api_key.as_deref(), &jwt_str),
+            || connect_and_subscribe_private_ws(&ws_url, api_key, jwt_ref),
         )
         .await
         {
@@ -94,7 +94,7 @@ impl PredictWorker {
                 Ok(open) => {
                     let ids: Vec<String> = open
                         .into_iter()
-                        .filter(|o| o.is_open() && o.market_id == Some(market_id))
+                        .filter(|o| o.is_open() && o.market_id.is_none_or(|m| m == market_id))
                         .map(|o| o.id)
                         .collect();
                     if !ids.is_empty() {
@@ -170,18 +170,12 @@ impl PredictWorker {
             ));
         }
 
-        if self.tracker.has_pending_settlements() {
-            return Ok(Some(
-                "Predict reconnect waiting for pending on-chain settlement".to_owned(),
-            ));
-        }
-
         // 4. Verify no live orders remain on this market.
         match self.rest.get_open_orders(Some(market_id)).await {
             Ok(open) => {
                 let remaining: Vec<String> = open
                     .into_iter()
-                    .filter(|o| o.is_open() && o.market_id == Some(market_id))
+                    .filter(|o| o.is_open() && o.market_id.is_none_or(|m| m == market_id))
                     .map(|o| o.id)
                     .collect();
                 if !remaining.is_empty() {
@@ -212,6 +206,11 @@ impl PredictWorker {
         };
         let expected_balance = self.starting_balance + self.tracker.session_net_fill_qty();
         if (actual_balance - expected_balance).abs() <= BALANCE_TOLERANCE {
+            // All tracked orders are closed, zero orders remain open on this
+            // market, and on-chain share balance matches accounted fills, so
+            // any pre-disconnect `orderTransactionSubmitted` either settled
+            // (reconciled above) or reverted while disconnected.
+            self.tracker.clear_pending_settlements();
             return Ok(None);
         }
         Ok(Some(format!(
@@ -230,7 +229,7 @@ impl PredictWorker {
         if let Ok(open) = self.rest.get_open_orders(Some(market_id)).await {
             let ids: Vec<String> = open
                 .into_iter()
-                .filter(|o| o.is_open() && o.market_id == Some(market_id))
+                .filter(|o| o.is_open() && o.market_id.is_none_or(|m| m == market_id))
                 .map(|o| o.id)
                 .collect();
             if !ids.is_empty() {

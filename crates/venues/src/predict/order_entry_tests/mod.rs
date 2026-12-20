@@ -160,21 +160,21 @@ fn full_lifecycle_partial_and_full_fills_two_step_settlement_dedup_and_heartbeat
     );
     server.push_ws(
         format!(
-            r#"{{"type":"M","topic":"predictWalletEvents/jwt-1","data":{{"type":"orderTransactionSuccess","orderId":"{venue_id}","orderHash":"{hash}","settlementId":"fill-1","timestampMs":1734567891000,"fill":{{"sharesWei":"4000000000000000000","priceWei":"400000000000000000","isMaker":true}},"fee":{{"amountWei":"20000000000000000","type":"COLLATERAL"}}}}}}"#
+            r#"{{"type":"M","topic":"predictWalletEvents/jwt-1","data":{{"type":"orderTransactionSuccess","orderId":"{venue_id}","orderHash":"{hash}","settlementId":"fill-1","timestamp":1734567891000,"isMaker":true,"details":{{"marketId":5330286}},"fill":{{"executedSizeWei":"4000000000000000000","executedPriceWei":"400000000000000000","executedValueWei":"1600000000000000000"}},"fee":{{"amountWei":"20000000000000000","type":"COLLATERAL"}}}}}}"#
         ),
         true,
     );
     // Duplicate of fill-1 must be ignored.
     server.push_ws(
         format!(
-            r#"{{"type":"M","topic":"predictWalletEvents/jwt-1","data":{{"type":"orderTransactionSuccess","orderId":"{venue_id}","orderHash":"{hash}","settlementId":"fill-1","timestampMs":1734567891000,"fill":{{"sharesWei":"4000000000000000000","priceWei":"400000000000000000","isMaker":true}},"fee":{{"amountWei":"20000000000000000","type":"COLLATERAL"}}}}}}"#
+            r#"{{"type":"M","topic":"predictWalletEvents/jwt-1","data":{{"type":"orderTransactionSuccess","orderId":"{venue_id}","orderHash":"{hash}","settlementId":"fill-1","timestamp":1734567891000,"isMaker":true,"details":{{"marketId":5330286}},"fill":{{"executedSizeWei":"4000000000000000000","executedPriceWei":"400000000000000000","executedValueWei":"1600000000000000000"}},"fee":{{"amountWei":"20000000000000000","type":"COLLATERAL"}}}}}}"#
         ),
         true,
     );
     // Remaining 6 shares -> full fill (left_book == true).
     server.push_ws(
         format!(
-            r#"{{"type":"M","topic":"predictWalletEvents/jwt-1","data":{{"type":"orderTransactionSuccess","orderId":"{venue_id}","orderHash":"{hash}","settlementId":"fill-2","timestampMs":1734567892000,"fill":{{"sharesWei":"6000000000000000000","priceWei":"400000000000000000","isMaker":false}},"fee":{{"amountWei":"30000000000000000","type":"COLLATERAL"}}}}}}"#
+            r#"{{"type":"M","topic":"predictWalletEvents/jwt-1","data":{{"type":"orderTransactionSuccess","orderId":"{venue_id}","orderHash":"{hash}","settlementId":"fill-2","timestamp":1734567892000,"isMaker":false,"details":{{"marketId":5330286}},"fill":{{"executedSizeWei":"6000000000000000000","executedPriceWei":"400000000000000000","executedValueWei":"2400000000000000000"}},"fee":{{"amountWei":"30000000000000000","type":"COLLATERAL"}}}}}}"#
         ),
         true,
     );
@@ -363,13 +363,11 @@ fn reconnect_recovery_ambiguous_submit_and_shutdown_cancel() {
             shares_wei: "4000000000000000000".to_owned(),
             price_wei: "500000000000000000".to_owned(),
             fee_wei: "10000000000000000".to_owned(),
-            is_maker: true,
-            timestamp_ms: 1734567900000,
         });
         st.position_shares_wei += 4 * 10u128.pow(18);
     }
     server.push_ws(
-        r#"{"type":"M","topic":"system.reconnect","data":{}}"#.to_owned(),
+        r#"{"type":"M","topic":"system","data":{"event":"reconnect","reason":"server_shutdown","graceMs":5000}}"#.to_owned(),
         true,
     );
     let rec_fills = wait_for_events(&mut venue, 1);
@@ -406,7 +404,7 @@ fn unknown_fill_and_balance_drift_trigger_fatal_and_cancel_open_orders() {
     let _ = wait_for_events(&mut venue, 1);
 
     server.push_ws(
-        r#"{"type":"M","topic":"predictWalletEvents/jwt-1","data":{"type":"orderTransactionSuccess","orderId":"99999","orderHash":"0xdeadbeef","settlementId":"rogue-1","fill":{"sharesWei":"1000000000000000000","priceWei":"500000000000000000"}}}"#
+        r#"{"type":"M","topic":"predictWalletEvents/jwt-1","data":{"type":"orderTransactionSuccess","orderId":"99999","orderHash":"0xdeadbeef","settlementId":"rogue-1","fill":{"executedSizeWei":"1000000000000000000","executedPriceWei":"500000000000000000","executedValueWei":"500000000000000000"}}}"#
             .to_owned(),
         true,
     );
@@ -549,4 +547,213 @@ fn testnet_omits_api_key_predict_account_signs_and_pending_noop_cancels_work() {
             ..
         }
     ));
+}
+
+#[test]
+fn order_manager_e2e_ws_to_rest_dedup_async_reject_and_missed_failed_settlement() {
+    use monte_actors::OrderIntent;
+    use monte_core::{ActorId, InstrumentId, StrategyId};
+    use monte_execution::{OrderManager, OrderRequest, OrderStatus};
+
+    let server = FakePredictServer::start(FakePredictState::default());
+    let (mut venue, _) =
+        connect_predict_live_venue_with_limits(server.config(), fast_limits()).unwrap();
+
+    let instrument = InstrumentId::from("PREDICT.BTC-UPDOWN-5M-1797694200_UP_F5EC945B");
+    let actor = ActorId::from("quoter-1");
+    let mut om = OrderManager::new(StrategyId::from("strat-1"));
+
+    // 1. Submit order via OrderManager -> 201 Accepted -> async WS orderNotAccepted (rejectedPostOnly).
+    // Must transition cleanly in OrderManager without InvalidTransition!
+    let reqs = om
+        .apply_intents(
+            vec![OrderIntent::SubmitLimit {
+                actor_id: actor.clone(),
+                instrument: instrument.clone(),
+                side: Side::Buy,
+                price: 0.45,
+                quantity: 5.0,
+                post_only: true,
+            }],
+            1_000,
+        )
+        .unwrap();
+    let sub1 = match &reqs[0] {
+        OrderRequest::Submit(r) => r.clone(),
+        other => panic!("expected Submit, got {other:?}"),
+    };
+    venue.submit(sub1.clone()).unwrap();
+    let acc1 = wait_for_events(&mut venue, 1);
+    for ev in acc1 {
+        om.apply_order_event(ev)
+            .expect("Accepted must apply cleanly to OrderManager");
+    }
+    let (vid1, hash1) = {
+        let st = server.state.lock().unwrap();
+        (st.open_orders[0].id.clone(), st.open_orders[0].order_hash.clone())
+    };
+    server.state.lock().unwrap().open_orders.clear();
+    server.push_ws(
+        format!(
+            r#"{{"type":"M","topic":"predictWalletEvents/jwt-1","data":{{"type":"orderNotAccepted","orderId":"{vid1}","orderHash":"{hash1}","reason":"rejectedPostOnly","timestamp":1734567910000,"details":{{"marketId":{TEST_MARKET_ID}}}}}}}"#
+        ),
+        true,
+    );
+    let na_evs = wait_for_events(&mut venue, 1);
+    for ev in na_evs {
+        om.apply_order_event(ev)
+            .expect("async orderNotAccepted after 201 Accepted must close cleanly in OrderManager");
+    }
+    assert_eq!(
+        om.orders().get(&sub1.internal_order_id).unwrap().status,
+        OrderStatus::Expired
+    );
+
+    // 2. Submit order -> WS fill (settlementId only, NO txHash) -> disconnect ->
+    // REST MATCH_SUCCESS (txHash only, NO settlementId) -> ZERO duplicate fills!
+    let reqs2 = om
+        .apply_intents(
+            vec![OrderIntent::SubmitLimit {
+                actor_id: actor.clone(),
+                instrument: instrument.clone(),
+                side: Side::Buy,
+                price: 0.50,
+                quantity: 4.0,
+                post_only: false,
+            }],
+            2_000,
+        )
+        .unwrap();
+    let sub2 = match &reqs2[0] {
+        OrderRequest::Submit(r) => r.clone(),
+        other => panic!("expected Submit, got {other:?}"),
+    };
+    venue.submit(sub2.clone()).unwrap();
+    for ev in wait_for_events(&mut venue, 1) {
+        om.apply_order_event(ev).unwrap();
+    }
+    let (vid2, hash2) = {
+        let st = server.state.lock().unwrap();
+        (st.open_orders[0].id.clone(), st.open_orders[0].order_hash.clone())
+    };
+    server.push_ws(
+        format!(
+            r#"{{"type":"M","topic":"predictWalletEvents/jwt-1","data":{{"type":"orderTransactionSuccess","orderId":"{vid2}","orderHash":"{hash2}","settlementId":"ws-only-sid-1","timestamp":1734567920000,"isMaker":true,"details":{{"marketId":{TEST_MARKET_ID}}},"fill":{{"executedSizeWei":"4000000000000000000","executedPriceWei":"500000000000000000","executedValueWei":"2000000000000000000"}},"fee":{{"amountWei":"0","type":"COLLATERAL"}}}}}}"#
+        ),
+        true,
+    );
+    for ev in wait_for_events(&mut venue, 1) {
+        om.apply_order_event(ev).unwrap();
+    }
+    assert_eq!(
+        om.orders().get(&sub2.internal_order_id).unwrap().status,
+        OrderStatus::Filled
+    );
+    {
+        let mut st = server.state.lock().unwrap();
+        st.open_orders.clear();
+        st.orders_by_hash.get_mut(&hash2).unwrap().status = "FILLED".to_owned();
+        st.position_shares_wei += 4 * 10u128.pow(18);
+        // Official REST MATCH_SUCCESS carries a txHash (`0xtxhash99`), NOT `ws-only-sid-1`.
+        st.activity.push(FakeActivityRecord {
+            settlement_id: "0xtxhash99".to_owned(),
+            market_id: TEST_MARKET_ID,
+            order_id: vid2,
+            order_hash: hash2,
+            shares_wei: "4000000000000000000".to_owned(),
+            price_wei: "500000000000000000".to_owned(),
+            fee_wei: "0".to_owned(),
+        });
+    }
+
+    // 3. Submit order -> WS orderTransactionSubmitted -> disconnect BEFORE failed tx arrives ->
+    // order cancelled & balance matches -> recovery must NOT deadlock on stale pending_settlements!
+    let reqs3 = om
+        .apply_intents(
+            vec![OrderIntent::SubmitLimit {
+                actor_id: actor,
+                instrument,
+                side: Side::Buy,
+                price: 0.40,
+                quantity: 5.0,
+                post_only: false,
+            }],
+            3_000,
+        )
+        .unwrap();
+    let sub3 = match &reqs3[0] {
+        OrderRequest::Submit(r) => r.clone(),
+        other => panic!("expected Submit, got {other:?}"),
+    };
+    venue.submit(sub3.clone()).unwrap();
+    for ev in wait_for_events(&mut venue, 1) {
+        om.apply_order_event(ev).unwrap();
+    }
+    let (vid3, hash3) = {
+        let st = server.state.lock().unwrap();
+        (st.open_orders[0].id.clone(), st.open_orders[0].order_hash.clone())
+    };
+    server.push_ws(
+        format!(
+            r#"{{"type":"M","topic":"predictWalletEvents/jwt-1","data":{{"type":"orderTransactionSubmitted","orderId":"{vid3}","orderHash":"{hash3}","settlementId":"reverted-during-disconnect","isMaker":true,"details":{{"marketId":{TEST_MARKET_ID}}}}}}}"#
+        ),
+        true,
+    );
+    std::thread::sleep(Duration::from_millis(40));
+    server.push_ws(
+        r#"{"type":"M","topic":"system","data":{"event":"reconnect","reason":"server_shutdown","graceMs":5000}}"#
+            .to_owned(),
+        true,
+    );
+    // Recovery cancels sub3, reconciles activity (zero duplicate fill on sub2!),
+    // verifies balance, clears stale pending_settlements, and reconnects WS #2.
+    for ev in wait_for_events(&mut venue, 1) {
+        om.apply_order_event(ev)
+            .expect("recovery close of sub3 must apply cleanly to OrderManager");
+    }
+    wait_for_ws_connections(&server, &mut venue, 2);
+    venue
+        .check_health()
+        .expect("worker must stay healthy after cross-channel dedup and missed failed settlement");
+    assert_eq!(
+        om.orders().get(&sub3.internal_order_id).unwrap().status,
+        OrderStatus::Expired
+    );
+}
+
+#[test]
+fn remove_orders_chunks_batches_over_100() {
+    use crate::predict::rest::{MAX_REMOVE_BATCH, PredictRestClient};
+    use crate::predict::signing::PredictSigner;
+
+    let server = FakePredictServer::start(FakePredictState::default());
+    let signer = PredictSigner::new(
+        TEST_PRIVATE_KEY,
+        PredictNetwork::Mainnet,
+        PredictWalletType::Eoa,
+        None,
+    )
+    .unwrap();
+    let rest = PredictRestClient::new(
+        server.rest_url.clone(),
+        PredictNetwork::Mainnet,
+        Some(PredictApiKey::new(TEST_API_KEY.to_owned()).unwrap()),
+        signer,
+    )
+    .unwrap();
+
+    let ids: Vec<String> = (1..=105).map(|i| i.to_string()).collect();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        rest.authenticate().await.unwrap();
+        let resp = rest.remove_orders_by_id(&ids).await.unwrap();
+        assert_eq!(resp.noop.len(), 105);
+    });
+    let calls = server.state.lock().unwrap().remove_calls.clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].len(), MAX_REMOVE_BATCH);
+    assert_eq!(calls[1].len(), 5);
 }

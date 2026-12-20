@@ -4,9 +4,9 @@
 mod wire;
 
 pub use wire::{
-    CreateOrderResponse, PredictRestError, RemoveOrdersResponse, RestActivity, RestFeeAmount,
-    RestFillAmounts, RestOrder, RestOrderInner, RestPosition, classify_cancel_reject,
-    classify_submit_reject, is_definitive_submit_reject,
+    CreateOrderResponse, CreateOrderResponseData, PredictRestError, RemoveOrdersResponse,
+    RestActivity, RestActivityFee, RestFeeAmount, RestFillAmounts, RestOrder, RestOrderInner,
+    RestPosition, classify_cancel_reject, classify_submit_reject, is_definitive_submit_reject,
 };
 pub(crate) use wire::deserialize_opt_string_or_u64;
 
@@ -171,6 +171,10 @@ impl PredictRestClient {
 
     pub fn signer(&self) -> &PredictSigner {
         &self.signer
+    }
+
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
     }
 
     pub async fn current_jwt(&self) -> Option<Zeroizing<String>> {
@@ -381,11 +385,14 @@ impl PredictRestClient {
             PredictRestError::http(status, format!("bad POST /v2/orders JSON: {e}"))
         })?;
         if parsed.success == Some(false) {
-            let detail = parsed
-                .message
-                .or(parsed.error)
-                .or(parsed.code)
-                .unwrap_or_else(|| "order rejected".to_owned());
+            let detail = match (parsed.error.as_deref(), parsed.message.as_deref()) {
+                (Some(code), Some(msg)) if !msg.eq_ignore_ascii_case(code) => {
+                    format!("{code}: {msg}")
+                }
+                (Some(code), _) => code.to_owned(),
+                (None, Some(msg)) => msg.to_owned(),
+                (None, None) => "order rejected".to_owned(),
+            };
             return Err(PredictRestError::http(status, detail));
         }
         Ok(parsed)
@@ -443,7 +450,8 @@ impl PredictRestClient {
                 path.push_str(&format!("&marketId={id}"));
             }
             if let Some(ref c) = cursor {
-                path.push_str(&format!("&after={c}"));
+                path.push_str("&after=");
+                path.push_str(&encode_query_component(c));
             }
             let (status, text) = self
                 .send_authed_json::<()>(reqwest::Method::GET, &path, None)
@@ -455,15 +463,17 @@ impl PredictRestClient {
                 let empty = rows.is_empty();
                 out.extend(rows);
                 if empty {
-                    break;
+                    return Ok(out);
                 }
             }
             match env.cursor.filter(|c| !c.is_empty()) {
                 Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
-                _ => break,
+                _ => return Ok(out),
             }
         }
-        Ok(out)
+        Err(PredictRestError::transport(format!(
+            "GET /v2/orders exceeded pagination limit ({MAX_PAGES} pages)"
+        )))
     }
 
     pub async fn get_order_by_hash(
@@ -486,6 +496,9 @@ impl PredictRestClient {
         }
     }
 
+    /// Fetch `MATCH_SUCCESS` fills from `GET /v2/account/activity`.
+    /// Official V2 endpoint does not accept a `marketId` query param; rows are
+    /// filtered by `market_id` client-side when provided.
     pub async fn get_match_activity(
         &self,
         market_id: Option<u64>,
@@ -494,11 +507,9 @@ impl PredictRestClient {
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
             let mut path = String::from("/v2/account/activity?eventTypes=MATCH_SUCCESS");
-            if let Some(id) = market_id {
-                path.push_str(&format!("&marketId={id}"));
-            }
             if let Some(ref c) = cursor {
-                path.push_str(&format!("&after={c}"));
+                path.push_str("&after=");
+                path.push_str(&encode_query_component(c));
             }
             let (status, text) = self
                 .send_authed_json::<()>(reqwest::Method::GET, &path, None)
@@ -508,17 +519,29 @@ impl PredictRestClient {
             })?;
             if let Some(rows) = env.data {
                 let empty = rows.is_empty();
-                out.extend(rows);
+                for row in rows {
+                    if !row.is_match_success() {
+                        continue;
+                    }
+                    if let Some(expected_market) = market_id
+                        && row.market_id.is_some_and(|m| m != expected_market)
+                    {
+                        continue;
+                    }
+                    out.push(row);
+                }
                 if empty {
-                    break;
+                    return Ok(out);
                 }
             }
             match env.cursor.filter(|c| !c.is_empty()) {
                 Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
-                _ => break,
+                _ => return Ok(out),
             }
         }
-        Ok(out)
+        Err(PredictRestError::transport(format!(
+            "GET /v2/account/activity exceeded pagination limit ({MAX_PAGES} pages)"
+        )))
     }
 
     pub async fn get_position_shares(
@@ -530,7 +553,7 @@ impl PredictRestClient {
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
             let path = match cursor.as_deref() {
-                Some(c) => format!("/v1/positions?after={c}"),
+                Some(c) => format!("/v1/positions?after={}", encode_query_component(c)),
                 None => "/v1/positions".to_owned(),
             };
             let (status, text) = self
@@ -542,9 +565,9 @@ impl PredictRestClient {
             if let Some(rows) = env.data {
                 let empty = rows.is_empty();
                 for row in rows {
-                    let market_match = row.resolved_market_id() == Some(market_id);
                     let pos_match = row.resolved_position_id() == Some(position_id);
-                    if market_match && (pos_match || row.resolved_position_id().is_none()) {
+                    let market_ok = row.resolved_market_id().is_none_or(|m| m == market_id);
+                    if pos_match && market_ok {
                         if let Some(raw_wei) = row.resolved_amount_wei() {
                             let wei = parse_wei_u128(raw_wei).map_err(|e| {
                                 PredictRestError::http(
@@ -557,15 +580,17 @@ impl PredictRestClient {
                     }
                 }
                 if empty {
-                    break;
+                    return Ok(wei_to_f64(total_wei));
                 }
             }
             match env.cursor.filter(|c| !c.is_empty()) {
                 Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
-                _ => break,
+                _ => return Ok(wei_to_f64(total_wei)),
             }
         }
-        Ok(wei_to_f64(total_wei))
+        Err(PredictRestError::transport(format!(
+            "GET /v1/positions exceeded pagination limit ({MAX_PAGES} pages)"
+        )))
     }
 
     pub async fn get_usdt_balance_rpc(
@@ -623,8 +648,15 @@ impl PredictRestClient {
         if stripped.is_empty() {
             return Ok(0.0);
         }
+        let padded;
+        let hex_even = if stripped.len() % 2 == 1 {
+            padded = format!("0{stripped}");
+            padded.as_str()
+        } else {
+            stripped
+        };
         let bytes =
-            hex::decode(stripped).map_err(|e| format!("bad BSC RPC hex {hex_word:?}: {e}"))?;
+            hex::decode(hex_even).map_err(|e| format!("bad BSC RPC hex {hex_word:?}: {e}"))?;
         if bytes.len() > 32 {
             return Err(format!("unexpected balanceOf word length {}", bytes.len()));
         }
@@ -636,6 +668,10 @@ impl PredictRestClient {
         let wei = u128::from_be_bytes(word[16..].try_into().unwrap());
         Ok(wei_to_f64(wei))
     }
+}
+
+fn encode_query_component(raw: &str) -> String {
+    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
 }
 
 #[cfg(test)]
@@ -694,5 +730,50 @@ mod tests {
         );
         assert!(!format!("{jwt:?}").contains("eyJhbGci"));
         assert!(!format!("{jwt:?}").contains("secret"));
+    }
+
+    #[test]
+    fn parses_official_predict_v2_wire_schemas() {
+        // Official ErrorResponse has numeric `code` and machine-readable `error`.
+        let err_json = r#"{"success":false,"code":400,"error":"create_order_price_precision_too_high","message":"Too many decimals","timestamp":"2026-12-20T00:00:00Z"}"#;
+        let detail = extract_error_detail(err_json);
+        assert!(detail.contains("create_order_price_precision_too_high"));
+        assert!(matches!(
+            classify_submit_reject(Some(400), &detail),
+            RejectReason::InvalidPrice(_)
+        ));
+        assert!(matches!(
+            classify_submit_reject(Some(400), "create_order_min_order_value_not_met: < 1 USDT"),
+            RejectReason::BelowMinimumValue(_)
+        ));
+        assert!(matches!(
+            classify_submit_reject(Some(400), "create_order_min_order_size_not_met: < 1 share"),
+            RejectReason::InvalidSize(_)
+        ));
+
+        // Official POST /v2/orders 201 response wraps orderId & orderHash inside `data`.
+        let co_json = r#"{"success":true,"data":{"orderId":"98765","orderHash":"0xabcd","removalLockedUntil":"2026-12-20T00:00:05Z"}}"#;
+        let co: CreateOrderResponse = serde_json::from_str(co_json).unwrap();
+        assert_eq!(co.resolved_order_id(), Some("98765"));
+        assert_eq!(co.resolved_order_hash(), Some("0xabcd"));
+
+        // Official GET /v2/orders OrderState uses `hash` (not `orderHash`).
+        let ord_json = r#"{"id":"98765","hash":"0xabcd","marketId":5330286,"status":"OPEN","amount":"5000000000000000000","amountFilled":"0"}"#;
+        let ord: RestOrder = serde_json::from_str(ord_json).unwrap();
+        assert_eq!(ord.resolved_hash(), Some("0xabcd"));
+        assert_eq!(ord.amount_filled_wei(), Some(0));
+
+        // Official GET /v2/account/activity ActivityEvent has string `fee`, `amount`, `price`.
+        let act_json = r#"{"name":"MATCH_SUCCESS","createdAt":"2026-12-20T00:00:01Z","transactionHash":"0xtx1","marketId":5330286,"orderId":"98765","orderHash":"0xabcd","amount":"5000000000000000000","price":"420000000000000000","collateralAmount":"2100000000000000000","fee":"10000000000000000"}"#;
+        let act: RestActivity = serde_json::from_str(act_json).unwrap();
+        assert!(act.is_match_success());
+        assert_eq!(act.resolved_shares_wei(), Some("5000000000000000000"));
+        assert_eq!(act.resolved_price_wei(), Some("420000000000000000"));
+        assert_eq!(act.resolved_fee_wei(), Some("10000000000000000"));
+
+        // RemoveOrdersResponse accepts both string and integer IDs.
+        let rem_json = r#"{"success":true,"removed":[101,"102"],"noop":[],"rejected":[],"pending":[]}"#;
+        let rem: RemoveOrdersResponse = serde_json::from_str(rem_json).unwrap();
+        assert_eq!(rem.removed, vec!["101".to_owned(), "102".to_owned()]);
     }
 }
