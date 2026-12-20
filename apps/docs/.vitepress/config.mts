@@ -475,6 +475,7 @@ const config = withMermaid({
               { text: "Lighter", link: "/venues/order-entry/lighter" },
               { text: "OKX", link: "/venues/order-entry/okx" },
               { text: "Polymarket", link: "/venues/order-entry/polymarket" },
+              { text: "Predict.fun", link: "/venues/order-entry/predict" },
               { text: "QFEX", link: "/venues/order-entry/qfex" },
               { text: "Travix", link: "/venues/order-entry/travix" },
               { text: "Uniswap v3 (UNIV3)", link: "/venues/order-entry/univ3" },

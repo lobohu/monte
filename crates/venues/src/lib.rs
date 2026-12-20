@@ -10,6 +10,7 @@ pub mod clmm;
 pub mod coinbase;
 pub mod crystal;
 pub mod databento;
+pub mod deflate_websocket;
 pub mod evm;
 pub mod extended;
 pub mod fees;

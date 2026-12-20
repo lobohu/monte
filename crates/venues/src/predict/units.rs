@@ -1,0 +1,387 @@
+//! Exact 1e18-wei fixed-point arithmetic and order validation for Predict.fun
+//! (`PREDICT` protocol V2).
+//!
+//! Predict.fun represents prices, outcome shares, and USDT collateral in 18
+//! decimals (`10^18` wei per whole unit). On-chain and API rules:
+//! - `0 < price_wei < 10^18`
+//! - GTD price must be an exact multiple of `10^(18 - decimalPrecision)`
+//! - Quantity sizes on a `0.01`-share grid (`SHARE_LOT_UNITS = 100.0`,
+//!   `10^16` wei per lot)
+//! - GTD Bid requires exact `(price_wei * shares_wei) % 10^18 == 0`
+//! - Bid minimum notional: `>= 1 USDT` (`10^18` wei)
+//! - GTD Ask minimum quantity: `>= 1 share` (`10^18` wei)
+//! - IOC / FOK Ask minimum quantity: `>= 0.01 share` (`10^16` wei)
+//! - Expiration window for all TIFs: `[now + 120s, now + 30d]`
+
+use super::signing::{PredictOrderSide, PredictTimeInForce};
+use monte_core::Side;
+use monte_execution::RejectReason;
+
+/// 18-decimal wei scale (`10^18` wei = 1 USDT or 1 outcome share).
+pub const WEI_SCALE: u128 = 1_000_000_000_000_000_000;
+/// Share lot grid: 0.01 shares per lot (`100.0` lots per share).
+pub const SHARE_LOT_UNITS: f64 = 100.0;
+const SHARE_LOT_SCALE: u128 = 100;
+/// Raw wei per 0.01-share lot (`10^16` wei).
+pub const SHARE_LOT_WEI: u128 = WEI_SCALE / SHARE_LOT_SCALE;
+
+/// Minimum Bid notional in wei (`1 USDT = 10^18 wei`).
+pub const MIN_BID_NOTIONAL_WEI: u128 = WEI_SCALE;
+/// Minimum GTD Ask size in wei (`1 share = 10^18 wei`).
+pub const MIN_GTD_ASK_SHARES_WEI: u128 = WEI_SCALE;
+/// Minimum IOC/FOK Ask size in wei (`0.01 share = 10^16 wei`).
+pub const MIN_MARKET_ASK_SHARES_WEI: u128 = SHARE_LOT_WEI;
+
+/// Unified live & simulated minimum quantity (1.0 share for resting GTD orders).
+pub const MIN_ORDER_QUANTITY: f64 = 1.0;
+/// Unified live & simulated minimum quote notional (1.0 USDT).
+pub const MIN_ORDER_NOTIONAL: f64 = 1.0;
+
+/// Minimum allowed order expiration delta from now (seconds).
+pub const MIN_EXPIRATION_SECS: u64 = 120;
+/// Maximum allowed order expiration delta from now (seconds, 30 days).
+pub const MAX_EXPIRATION_SECS: u64 = 30 * 24 * 60 * 60;
+/// Default GTD expiration delta (30d minus 5m margin for clock skew).
+pub const DEFAULT_GTD_EXPIRATION_SECS: u64 = MAX_EXPIRATION_SECS - 300;
+/// Default IOC/FOK expiration delta (5m, matching `predict-sdk`).
+pub const DEFAULT_MARKET_EXPIRATION_SECS: u64 = 300;
+
+const MAX_DECIMAL_PRECISION: u32 = 6;
+const GRID_TOLERANCE: f64 = 1e-6;
+
+/// Precomputed price quantization rules from `decimalPrecision` (`1..=6`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PredictPricePrecision {
+    pub decimal_precision: u32,
+    pub price_scale: u64,
+    pub price_step_wei: u128,
+    pub tick_size: f64,
+}
+
+impl PredictPricePrecision {
+    pub fn from_decimal_precision(decimal_precision: u32) -> Result<Self, String> {
+        if !(1..=MAX_DECIMAL_PRECISION).contains(&decimal_precision) {
+            return Err(format!(
+                "unsupported Predict decimalPrecision {decimal_precision}; expected 1..={MAX_DECIMAL_PRECISION}"
+            ));
+        }
+        let price_scale = 10u64.pow(decimal_precision);
+        let price_step_wei = 10u128.pow(18 - decimal_precision);
+        let tick_size = 1.0 / (price_scale as f64);
+        Ok(Self {
+            decimal_precision,
+            price_scale,
+            price_step_wei,
+            tick_size,
+        })
+    }
+
+    pub fn from_tick_size(tick_size: f64) -> Result<Self, String> {
+        if !tick_size.is_finite() || tick_size <= 0.0 || tick_size >= 1.0 {
+            return Err(format!("invalid Predict tick_size {tick_size}"));
+        }
+        for p in 1..=MAX_DECIMAL_PRECISION {
+            let candidate = Self::from_decimal_precision(p)?;
+            if (candidate.tick_size - tick_size).abs() <= 1e-12 {
+                return Ok(candidate);
+            }
+        }
+        Err(format!(
+            "unsupported Predict tick_size {tick_size}; expected 10^-p for p in 1..={MAX_DECIMAL_PRECISION}"
+        ))
+    }
+}
+
+/// Validated, exact 1e18-wei Predict order amounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuantizedPredictOrder {
+    pub side: PredictOrderSide,
+    pub price_wei: u128,
+    pub shares_wei: u128,
+    pub notional_wei: u128,
+    pub maker_amount: u128,
+    pub taker_amount: u128,
+}
+
+pub fn quantize_order(
+    side: Side,
+    price: f64,
+    quantity: f64,
+    tif: PredictTimeInForce,
+    precision: PredictPricePrecision,
+) -> Result<QuantizedPredictOrder, RejectReason> {
+    if !price.is_finite() || price <= 0.0 || price >= 1.0 {
+        return Err(RejectReason::InvalidPrice(format!(
+            "price {price} outside Predict (0, 1) bounds"
+        )));
+    }
+    let scaled_price_f = price * (precision.price_scale as f64);
+    let scaled_price_rounded = scaled_price_f.round();
+    if (scaled_price_f - scaled_price_rounded).abs() > GRID_TOLERANCE {
+        return Err(RejectReason::InvalidPrice(format!(
+            "price {price} is not aligned to Predict tick {}",
+            precision.tick_size
+        )));
+    }
+    let scaled_price = scaled_price_rounded as u64;
+    if scaled_price == 0 || scaled_price >= precision.price_scale {
+        return Err(RejectReason::InvalidPrice(format!(
+            "price {price} outside Predict (0, 1) tick bounds"
+        )));
+    }
+    let price_wei = u128::from(scaled_price) * precision.price_step_wei;
+
+    if !quantity.is_finite() || quantity <= 0.0 {
+        return Err(RejectReason::InvalidSize(format!(
+            "quantity {quantity} must be positive"
+        )));
+    }
+    let lots_f = quantity * SHARE_LOT_UNITS;
+    let lots_rounded = lots_f.round();
+    if (lots_f - lots_rounded).abs() > GRID_TOLERANCE || lots_rounded < 1.0 {
+        return Err(RejectReason::InvalidSize(format!(
+            "quantity {quantity} is not aligned to Predict 0.01-share lot grid"
+        )));
+    }
+    if lots_rounded > (u128::MAX / SHARE_LOT_WEI) as f64 {
+        return Err(RejectReason::InvalidSize(format!(
+            "quantity {quantity} overflows 1e18 wei representation"
+        )));
+    }
+    let lots = lots_rounded as u128;
+    let shares_wei = lots
+        .checked_mul(SHARE_LOT_WEI)
+        .ok_or_else(|| RejectReason::InvalidSize(format!("quantity {quantity} overflow")))?;
+
+    quantize_order_wei(side, price_wei, shares_wei, tif, precision)
+}
+
+pub fn quantize_order_wei(
+    side: Side,
+    price_wei: u128,
+    shares_wei: u128,
+    tif: PredictTimeInForce,
+    precision: PredictPricePrecision,
+) -> Result<QuantizedPredictOrder, RejectReason> {
+    if price_wei == 0 || price_wei >= WEI_SCALE {
+        return Err(RejectReason::InvalidPrice(format!(
+            "price_wei {price_wei} outside (0, 1e18)"
+        )));
+    }
+    if tif == PredictTimeInForce::Gtd && !price_wei.is_multiple_of(precision.price_step_wei) {
+        return Err(RejectReason::InvalidPrice(format!(
+            "price_wei {price_wei} is not a multiple of step {}",
+            precision.price_step_wei
+        )));
+    }
+    if shares_wei == 0 {
+        return Err(RejectReason::InvalidSize(
+            "shares_wei must be positive".to_owned(),
+        ));
+    }
+
+    let notional_wei = match (side, tif) {
+        (Side::Buy, PredictTimeInForce::Gtd) => mul_div_exact_u128(price_wei, shares_wei, WEI_SCALE)
+            .ok_or_else(|| {
+                RejectReason::InvalidOrder(format!(
+                    "GTD Bid (price_wei={price_wei} * shares_wei={shares_wei}) is not an exact multiple of 1e18"
+                ))
+            })?,
+        _ => mul_div_floor_u128(price_wei, shares_wei, WEI_SCALE).ok_or_else(|| {
+            RejectReason::InvalidSize("order notional overflows u128".to_owned())
+        })?,
+    };
+
+    match side {
+        Side::Buy => {
+            if notional_wei < MIN_BID_NOTIONAL_WEI {
+                return Err(RejectReason::BelowMinimumValue(format!(
+                    "Bid notional {:.6} USDT is below Predict 1.0 USDT minimum",
+                    wei_to_f64(notional_wei)
+                )));
+            }
+            Ok(QuantizedPredictOrder {
+                side: PredictOrderSide::Buy,
+                price_wei,
+                shares_wei,
+                notional_wei,
+                maker_amount: notional_wei,
+                taker_amount: shares_wei,
+            })
+        }
+        Side::Sell => {
+            let min_shares = match tif {
+                PredictTimeInForce::Gtd => MIN_GTD_ASK_SHARES_WEI,
+                PredictTimeInForce::Ioc | PredictTimeInForce::Fok => MIN_MARKET_ASK_SHARES_WEI,
+            };
+            if shares_wei < min_shares {
+                return Err(RejectReason::InvalidSize(format!(
+                    "Ask size {:.6} shares is below Predict {:.2}-share minimum for {tif:?}",
+                    wei_to_f64(shares_wei),
+                    wei_to_f64(min_shares)
+                )));
+            }
+            if notional_wei == 0 {
+                return Err(RejectReason::BelowMinimumValue(
+                    "Ask quote notional rounds to zero wei".to_owned(),
+                ));
+            }
+            Ok(QuantizedPredictOrder {
+                side: PredictOrderSide::Sell,
+                price_wei,
+                shares_wei,
+                notional_wei,
+                maker_amount: shares_wei,
+                taker_amount: notional_wei,
+            })
+        }
+    }
+}
+
+pub fn validate_expiration(now_secs: u64, expiration_secs: u64) -> Result<(), RejectReason> {
+    let min_exp = now_secs.saturating_add(MIN_EXPIRATION_SECS);
+    let max_exp = now_secs.saturating_add(MAX_EXPIRATION_SECS);
+    if expiration_secs < min_exp || expiration_secs > max_exp {
+        return Err(RejectReason::InvalidOrder(format!(
+            "expiration {expiration_secs} outside Predict [{min_exp}, {max_exp}] window"
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+pub fn wei_to_f64(wei: u128) -> f64 {
+    (wei as f64) / (WEI_SCALE as f64)
+}
+
+pub fn parse_wei_u128(raw: &str) -> Result<u128, String> {
+    let s = raw.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid Predict wei string {raw:?}"));
+    }
+    s.parse::<u128>()
+        .map_err(|err| format!("invalid Predict wei string {raw:?}: {err}"))
+}
+
+pub fn wei_str_to_f64(raw: &str) -> Result<f64, String> {
+    Ok(wei_to_f64(parse_wei_u128(raw)?))
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+pub fn mul_div_exact_u128(a: u128, b: u128, d: u128) -> Option<u128> {
+    if d == 0 {
+        return None;
+    }
+    let g1 = gcd_u128(a, d);
+    let a1 = a / g1;
+    let d1 = d / g1;
+    let g2 = gcd_u128(b, d1);
+    let b1 = b / g2;
+    let d2 = d1 / g2;
+    if d2 != 1 {
+        return None;
+    }
+    a1.checked_mul(b1)
+}
+
+fn mul_div_floor_u128(a: u128, b: u128, d: u128) -> Option<u128> {
+    if d == 0 {
+        return None;
+    }
+    let g1 = gcd_u128(a, d);
+    let a1 = a / g1;
+    let d1 = d / g1;
+    let g2 = gcd_u128(b, d1);
+    let b1 = b / g2;
+    let d2 = d1 / g2;
+    if let Some(prod) = a1.checked_mul(b1) {
+        return Some(prod / d2);
+    }
+    let q = a1 / d2;
+    let r = a1 % d2;
+    let hi = q.checked_mul(b1)?;
+    let lo = r.checked_mul(b1)? / d2;
+    hi.checked_add(lo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantizes_valid_buy_and_sell_orders() {
+        let p2 = PredictPricePrecision::from_decimal_precision(2).unwrap();
+        let buy = quantize_order(Side::Buy, 0.42, 10.0, PredictTimeInForce::Gtd, p2).unwrap();
+        assert_eq!(buy.price_wei, 420_000_000_000_000_000);
+        assert_eq!(buy.shares_wei, 10_000_000_000_000_000_000);
+        assert_eq!(buy.maker_amount, 4_200_000_000_000_000_000);
+        assert_eq!(buy.taker_amount, 10_000_000_000_000_000_000);
+
+        let sell = quantize_order(Side::Sell, 0.58, 12.34, PredictTimeInForce::Gtd, p2).unwrap();
+        assert_eq!(sell.maker_amount, 12_340_000_000_000_000_000);
+        assert_eq!(sell.taker_amount, 7_157_200_000_000_000_000);
+    }
+
+    #[test]
+    fn classifies_local_reject_reasons() {
+        let p2 = PredictPricePrecision::from_decimal_precision(2).unwrap();
+        assert!(matches!(
+            quantize_order(Side::Buy, 0.0, 10.0, PredictTimeInForce::Gtd, p2),
+            Err(RejectReason::InvalidPrice(_))
+        ));
+        assert!(matches!(
+            quantize_order(Side::Buy, 1.0, 10.0, PredictTimeInForce::Gtd, p2),
+            Err(RejectReason::InvalidPrice(_))
+        ));
+        assert!(matches!(
+            quantize_order(Side::Buy, 0.425, 10.0, PredictTimeInForce::Gtd, p2),
+            Err(RejectReason::InvalidPrice(_))
+        ));
+        assert!(matches!(
+            quantize_order(Side::Buy, 0.42, 10.005, PredictTimeInForce::Gtd, p2),
+            Err(RejectReason::InvalidSize(_))
+        ));
+        assert!(matches!(
+            quantize_order(Side::Buy, 0.42, 2.0, PredictTimeInForce::Gtd, p2),
+            Err(RejectReason::BelowMinimumValue(_))
+        ));
+        assert!(matches!(
+            quantize_order(Side::Sell, 0.50, 0.99, PredictTimeInForce::Gtd, p2),
+            Err(RejectReason::InvalidSize(_))
+        ));
+        let ioc_sell =
+            quantize_order(Side::Sell, 0.50, 0.01, PredictTimeInForce::Ioc, p2).unwrap();
+        assert_eq!(ioc_sell.maker_amount, 10_000_000_000_000_000);
+        assert_eq!(ioc_sell.taker_amount, 5_000_000_000_000_000);
+    }
+
+    #[test]
+    fn gtd_bid_requires_exact_wei_divisibility() {
+        let p2 = PredictPricePrecision::from_decimal_precision(2).unwrap();
+        assert!(matches!(
+            quantize_order_wei(
+                Side::Buy,
+                330_000_000_000_000_000,
+                10_000_000_000_000_000_001,
+                PredictTimeInForce::Gtd,
+                p2,
+            ),
+            Err(RejectReason::InvalidOrder(_))
+        ));
+    }
+
+    #[test]
+    fn large_share_quantities_do_not_overflow() {
+        let p4 = PredictPricePrecision::from_decimal_precision(4).unwrap();
+        let q = quantize_order(Side::Buy, 0.5432, 1_000_000.0, PredictTimeInForce::Gtd, p4).unwrap();
+        assert_eq!(q.notional_wei, 543_200 * WEI_SCALE);
+    }
+}

@@ -216,6 +216,22 @@ pub fn claim_polymarket_key(key_fp: &str) -> Result<(), RuntimeBuildError> {
     claim_api_key("Polymarket", "polymarket-key", key_fp)
 }
 
+/// Claim Predict.fun Mainnet API key fingerprint `key_fp` for this process until it exits.
+pub fn claim_predict_key(key_fp: &str) -> Result<(), RuntimeBuildError> {
+    claim_api_key("Predict", "predict-key", key_fp)
+}
+
+/// Claim Predict.fun account address (EOA or Predict Account smart wallet) for
+/// this process until it exits.
+pub fn claim_predict_account(account: &str) -> Result<(), RuntimeBuildError> {
+    let lower = account.trim().to_ascii_lowercase();
+    claim_named(&format!("predict-account-{lower}"), |holder| {
+        format!(
+            "Predict account {lower} is already trading under {holder}. Each strategy              needs its own wallet/account; stop the other first."
+        )
+    })
+}
+
 /// Claim Polymarket funder account address for this process until it exits when
 /// it differs from the EOA signing key (Proxy, Gnosis Safe, or Deposit Wallet).
 pub fn claim_polymarket_account(account: &str) -> Result<(), RuntimeBuildError> {

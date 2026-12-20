@@ -251,6 +251,7 @@ pub enum VenueConfig {
     Kalshi(KalshiVenueConfig),
     Travix(TravixVenueConfig),
     Polymarket(PolymarketVenueConfig),
+    Predict(PredictVenueConfig),
     Univ3(Univ3VenueConfig),
     Univ4(Univ4VenueConfig),
 }
@@ -292,6 +293,7 @@ impl<'de> Deserialize<'de> for VenueConfig {
             "Qfex" => serde_json::from_value(body).map(Self::Qfex),
             "Travix" => serde_json::from_value(body).map(Self::Travix),
             "Polymarket" => serde_json::from_value(body).map(Self::Polymarket),
+            "Predict" => serde_json::from_value(body).map(Self::Predict),
             "Univ3" => serde_json::from_value(body).map(Self::Univ3),
             "Univ4" => serde_json::from_value(body).map(Self::Univ4),
             other => return Err(de::Error::custom(format!("unknown venue type {other}"))),
@@ -359,6 +361,7 @@ impl VenueConfig {
             Self::Kalshi(_) => "Kalshi",
             Self::Travix(_) => "Travix",
             Self::Polymarket(_) => "Polymarket",
+            Self::Predict(_) => "Predict",
             Self::Univ3(_) => "Univ3",
             Self::Univ4(_) => "Univ4",
         }
@@ -385,6 +388,7 @@ impl VenueConfig {
             Self::Kalshi(config) => config.instrument.as_ref(),
             Self::Travix(config) => config.instrument.as_ref(),
             Self::Polymarket(config) => config.instrument.as_ref(),
+            Self::Predict(config) => config.instrument.as_ref(),
             Self::Univ3(config) => config.instrument.as_ref(),
             Self::Univ4(config) => config.instrument.as_ref(),
         }
@@ -408,6 +412,7 @@ impl VenueConfig {
             Self::Hyperliquid(venue) if venue.is_outcome() => venue.target_base_quantity,
             Self::Coinbase(venue) => venue.target_base_quantity,
             Self::Polymarket(venue) => venue.target_base_quantity,
+            Self::Predict(venue) => venue.target_base_quantity,
             Self::Kalshi(venue) => (!venue.is_perp())
                 .then_some(venue.target_base_quantity)
                 .flatten(),
@@ -467,6 +472,7 @@ impl VenueConfig {
             | Self::Bybit(_)
             | Self::Coinbase(_)
             | Self::Polymarket(_)
+            | Self::Predict(_)
             | Self::Qfex(_)
             | Self::Travix(_) => KeyUse::Unshared,
         }
@@ -494,6 +500,7 @@ impl VenueConfig {
             Self::Coinbase(config) => config.private_key_env.as_deref(),
             Self::Travix(config) => config.private_key_env.as_deref(),
             Self::Polymarket(config) => config.private_key_env.as_deref(),
+            Self::Predict(config) => config.private_key_env.as_deref(),
             Self::Univ3(config) => config.private_key_env.as_deref(),
             Self::Univ4(config) => config.private_key_env.as_deref(),
         }
@@ -520,6 +527,7 @@ impl VenueConfig {
             Self::Kalshi(config) => config.tick_size,
             Self::Travix(config) => config.tick_size,
             Self::Polymarket(config) => config.tick_size,
+            Self::Predict(config) => config.tick_size,
             Self::Univ3(config) => config.tick_size,
             Self::Univ4(config) => config.tick_size,
         }
@@ -556,6 +564,13 @@ impl VenueConfig {
     pub fn as_polymarket(&self) -> Option<&PolymarketVenueConfig> {
         match self {
             Self::Polymarket(config) => Some(config),
+            _ => None,
+        }
+    }
+
+    pub fn as_predict(&self) -> Option<&PredictVenueConfig> {
+        match self {
+            Self::Predict(config) => Some(config),
             _ => None,
         }
     }

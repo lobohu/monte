@@ -217,6 +217,17 @@ pub fn travix_order_rules(
 
 /// Polymarket: 0.01-share lot grid (`SHARE_LOT_UNITS = 100.0`) and `min_order_size`
 /// from the venue's live `/book` / `/markets` response, matching `recorded_size_rules`.
+/// Predict.fun: 0.01-share lot grid (`SHARE_LOT_UNITS = 100.0`), 1.0-share GTD
+/// minimum quantity, and 1.0 USDT minimum bid notional, matching
+/// `recorded_size_rules` in `monte_market_data::replay::size_rules`.
+pub fn predict_order_rules() -> OrderSizeRules {
+    OrderSizeRules {
+        size_units: Some(monte_venues::predict::units::SHARE_LOT_UNITS),
+        min_notional: monte_venues::predict::units::MIN_ORDER_NOTIONAL,
+        min_quantity: monte_venues::predict::units::MIN_ORDER_QUANTITY,
+    }
+}
+
 pub fn polymarket_order_rules(
     info: &monte_venues::polymarket::PolymarketMarketInfo,
 ) -> OrderSizeRules {

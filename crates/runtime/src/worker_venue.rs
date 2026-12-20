@@ -129,6 +129,14 @@ pub fn build_worker_live_venue(
                 order_rules,
             ))
         }
+        VenueConfig::Predict(venue) => {
+            let (live, order_rules) = crate::predict::build_predict_live_venue(config)?;
+            Ok((
+                live,
+                crate::predict::predict_shutdown_grace(venue),
+                order_rules,
+            ))
+        }
         other => Err(RuntimeBuildError::UnsupportedVenue(
             other.venue_type().to_owned(),
         )),

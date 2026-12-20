@@ -116,6 +116,7 @@ impl WalletMonitor {
             VenueConfig::Kalshi(v) => v.instrument.clone(),
             VenueConfig::Travix(v) => v.instrument.clone(),
             VenueConfig::Polymarket(v) => v.instrument.clone(),
+            VenueConfig::Predict(v) => v.instrument.clone(),
             VenueConfig::Univ3(v) => v.instrument.clone(),
             VenueConfig::Univ4(v) => v.instrument.clone(),
         };
@@ -514,6 +515,32 @@ pub(crate) fn balance_reader(
                 credentials,
             })
         }
+        VenueConfig::Predict(v) => {
+            let market_id = v.market_id.ok_or("Missing Predict market_id")?;
+            let outcome_label = v
+                .instrument
+                .as_ref()
+                .map(|i| i.as_str().to_owned())
+                .unwrap_or_else(|| "SHARES".to_owned());
+            let private_key_hex = zeroize::Zeroizing::new(
+                monte_venues::strategy_key::from_env_named(config.private_key_env())?,
+            );
+            let network = crate::predict::predict_network(v);
+            let wallet_type = crate::predict::predict_wallet_type(v);
+            let api_key = crate::predict::predict_api_key(v)?;
+            BalanceSource::Predict(monte_venues::predict::PredictBalanceParams {
+                market_id,
+                position_id: None,
+                outcome_label,
+                network,
+                wallet_type,
+                predict_account_address: v.predict_account_address.clone(),
+                private_key_hex,
+                api_key,
+                rpc_url: v.rpc_url.clone(),
+                rest_url_override: None,
+            })
+        }
     };
     let rpc_url = balance_rpc_url(&source)?;
     BalanceReader::new(source, address, rpc_url).map_err(|e| e.to_string())
@@ -543,7 +570,7 @@ fn balance_rpc_url(source: &BalanceSource) -> Result<Option<String>, String> {
         | BalanceSource::Qfex(_)
         | BalanceSource::Kalshi(_)
         | BalanceSource::Travix { .. }
-        | BalanceSource::Polymarket(_) => return Ok(None),
+        | BalanceSource::Polymarket(_) | BalanceSource::Predict(_) => return Ok(None),
     };
     url.map(Some).map_err(|error| error.to_string())
 }

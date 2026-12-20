@@ -3545,3 +3545,97 @@ fn based_perp_and_spot_venue_config_validation() {
         .to_string();
     assert!(err.contains("BASED spot has no native modify"), "{err}");
 }
+
+
+const PREDICT_INSTRUMENT: &str = "PREDICT.BTC-UPDOWN-5M-1797694200_UP_F5EC945B";
+const PREDICT_VENUE: &str = r#"    "instrument": "PREDICT.BTC-UPDOWN-5M-1797694200_UP_F5EC945B",
+    "market_id": 5330286,
+    "tick_size": 0.01,
+    "target_base_quantity": 0.0"#;
+
+fn predict_runtime_json(instrument: &str, venue: &str) -> String {
+    valid_runtime_json()
+        .replace(
+            DEFAULT_VENUE,
+            &format!("\"venue\": {{\n    \"type\": \"Predict\",\n{venue}\n  }}"),
+        )
+        .replace("KURU2.MONUSDC", instrument)
+}
+
+#[test]
+fn parses_and_validates_predict_venue_config() {
+    let parsed = RuntimeConfig::from_json(&predict_runtime_json(PREDICT_INSTRUMENT, PREDICT_VENUE))
+        .expect("valid Predict EOA config");
+    let venue = parsed.venues[0].as_predict().expect("Predict venue");
+    assert_eq!(venue.market_id, Some(5330286));
+    assert_eq!(venue.api_key_env(), DEFAULT_PREDICT_API_KEY_ENV);
+    assert!(!venue.is_testnet());
+    assert_eq!(parsed.venues[0].key_use(), KeyUse::Unshared);
+
+    let smart_wallet = format!(
+        "{PREDICT_VENUE},\n    \"network\": \"testnet\",\n    \"wallet_type\": \"predict_account\",\n    \"predict_account_address\": \"0x70997970C51812dc3A010C7d01b50e0d17dc79C8\",\n    \"builder_code\": \"0x112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00\",\n    \"rpc_url\": \"https://bsc-testnet-dataseed.bnbchain.org/\""
+    );
+    let sw_parsed =
+        RuntimeConfig::from_json(&predict_runtime_json(PREDICT_INSTRUMENT, &smart_wallet))
+            .expect("valid Predict Account testnet config");
+    assert!(sw_parsed.venues[0].as_predict().unwrap().is_testnet());
+
+    for (instrument, venue, expected) in [
+        (
+            "POLYMARKET.BTC_UP_11111111",
+            PREDICT_VENUE.replace(PREDICT_INSTRUMENT, "POLYMARKET.BTC_UP_11111111"),
+            "venue.instrument: Predict instruments start with PREDICT.",
+        ),
+        (
+            PREDICT_INSTRUMENT,
+            PREDICT_VENUE.replace("\"market_id\": 5330286", "\"market_id\": 0"),
+            "venue.market_id: must be positive",
+        ),
+        (
+            PREDICT_INSTRUMENT,
+            PREDICT_VENUE.replace("\"tick_size\": 0.01", "\"tick_size\": 1.0"),
+            "venue.tick_size: must be strictly between 0 and 1",
+        ),
+        (
+            PREDICT_INSTRUMENT,
+            format!("{PREDICT_VENUE},\n    \"wallet_type\": \"predict_account\""),
+            "venue.predict_account_address: required when wallet_type is predict_account",
+        ),
+        (
+            PREDICT_INSTRUMENT,
+            format!("{PREDICT_VENUE},\n    \"predict_account_address\": \"0x1234\""),
+            "venue.predict_account_address: must be a 0x-prefixed 40-hex-char EVM address",
+        ),
+        (
+            PREDICT_INSTRUMENT,
+            format!("{PREDICT_VENUE},\n    \"builder_code\": \"0x1234\""),
+            "venue.builder_code: must be a 0x-prefixed 64-hex-char bytes32 builder code",
+        ),
+        (
+            PREDICT_INSTRUMENT,
+            format!("{PREDICT_VENUE},\n    \"rpc_url\": \"ws://localhost:8545\""),
+            "venue.rpc_url: must start with http:// or https://",
+        ),
+        (
+            PREDICT_INSTRUMENT,
+            format!("{PREDICT_VENUE},\n    \"shutdown_grace_secs\": 0"),
+            "venue.shutdown_grace_secs: must be positive",
+        ),
+    ] {
+        assert_validation_message_contains(
+            RuntimeConfig::from_json(&predict_runtime_json(instrument, &venue)),
+            expected,
+        );
+    }
+
+    let venue = format!("{PREDICT_VENUE},\n    \"maker_fee_bps\": 0");
+    assert_json_error_contains(
+        RuntimeConfig::from_json(&predict_runtime_json(PREDICT_INSTRUMENT, &venue)),
+        "venue.maker_fee_bps: Predict fills report their own fee, so it is not configurable",
+    );
+    let venue = format!("{PREDICT_VENUE},\n    \"taker_fee_bps\": 0");
+    assert_json_error_contains(
+        RuntimeConfig::from_json(&predict_runtime_json(PREDICT_INSTRUMENT, &venue)),
+        "venue.taker_fee_bps: Predict fills report their own fee, so it is not configurable",
+    );
+}

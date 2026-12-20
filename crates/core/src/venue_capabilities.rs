@@ -406,6 +406,25 @@ pub fn venue_capabilities(venue: &str) -> VenueCapabilities {
             cancel_all: true,
             ..NO_ADAPTER
         },
+        // Established from Predict.fun V2 API docs and official `predict-sdk` v0.1.8
+        // (2026-12): `POST /v2/orders` returns a venue-assigned `orderId` (plus
+        // deterministic EIP-712 `orderHash`) and has no client-assigned cancel ID;
+        // there is no native modify or cancel-replace endpoint; limit orders
+        // support GTD (with optional `isPostOnly`), IOC, and FOK, so resting
+        // orders need not be post-only; private WS `orderTransactionSuccess` and
+        // `GET /v2/account/activity` report exact per-fill `fee.amountWei`; and
+        // Predict has no single native server cancel-all endpoint (removal uses
+        // `POST /v2/orders/remove` in batches of up to 100 IDs), so `cancel_all`
+        // is `false`.
+        "PREDICT" => VenueCapabilities {
+            client_order_ids: false,
+            modify: ModifySupport::Unsupported,
+            rejected_modify_keeps_parent: true,
+            modify_pipelining: ModifyPipelining::None,
+            requires_post_only: false,
+            fills_report_fees: true,
+            cancel_all: false,
+        },
         // Established from QFEX API docs (`docs.qfex.com`, 2026-12):
         // - Orders carry a unique `client_order_id` assigned before sending,
         //   and `cancel_order` with `cancel_order_id_type: "client_order_id"`
@@ -679,6 +698,16 @@ mod tests {
                 false,
                 true,
                 true,
+            ),
+            (
+                "PREDICT",
+                false,
+                ModifySupport::Unsupported,
+                true,
+                ModifyPipelining::None,
+                false,
+                true,
+                false,
             ),
             (
                 "QFEX",

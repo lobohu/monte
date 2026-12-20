@@ -1,0 +1,229 @@
+//! Typed Private WebSocket wire models and parser for Predict.fun
+//! (`predictWalletEvents/<JWT>`, `heartbeat`, `system.reconnect`).
+//! Zero `serde_json::Value` / `json!()`.
+
+use super::super::rest::deserialize_opt_string_or_u64;
+use chrono::DateTime;
+use monte_core::Timestamp;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+/// Typed outbound WS subscribe request (single topic per Predict WS spec).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsSubscribeRequest {
+    pub method: &'static str,
+    pub request_id: u64,
+    pub params: [String; 1],
+}
+
+impl WsSubscribeRequest {
+    pub fn wallet_events(request_id: u64, jwt: &str) -> Self {
+        Self {
+            method: "subscribe",
+            request_id,
+            params: [format!("predictWalletEvents/{jwt}")],
+        }
+    }
+}
+
+/// Typed outbound WS heartbeat echo (`{"method":"heartbeat","data":<ts>}`).
+#[derive(Serialize)]
+pub struct WsHeartbeatReply {
+    pub method: &'static str,
+    pub data: i64,
+}
+
+impl WsHeartbeatReply {
+    pub fn new(data: i64) -> Self {
+        Self {
+            method: "heartbeat",
+            data,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWsEnvelope<'a> {
+    #[serde(default, rename = "type")]
+    msg_type: Option<&'a str>,
+    #[serde(default)]
+    topic: Option<&'a str>,
+    #[serde(default)]
+    request_id: Option<u64>,
+    #[serde(default)]
+    success: Option<bool>,
+    #[serde(borrow, default)]
+    data: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    error: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct RawWsError {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// Exact 1e18-wei fill fields from `predictWalletEvents` (`fill.*`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsFillData {
+    #[serde(default)]
+    pub shares_wei: Option<String>,
+    #[serde(default)]
+    pub collateral_wei: Option<String>,
+    #[serde(default)]
+    pub price_wei: Option<String>,
+    #[serde(default)]
+    pub is_maker: Option<bool>,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+/// Exact 1e18-wei fee fields from `predictWalletEvents` (`fee.*`).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsFeeData {
+    #[serde(default)]
+    pub amount_wei: Option<String>,
+    #[serde(default, rename = "type")]
+    pub fee_type: Option<String>,
+}
+
+/// Typed `data` payload for `predictWalletEvents/<JWT>`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletEventPayload {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_u64")]
+    pub order_id: Option<String>,
+    #[serde(default)]
+    pub order_hash: Option<String>,
+    #[serde(default)]
+    pub market_id: Option<u64>,
+    #[serde(default)]
+    pub settlement_id: Option<String>,
+    #[serde(default)]
+    pub transaction_hash: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<i64>,
+    #[serde(default)]
+    pub timestamp_ms: Option<i64>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub fill: Option<WsFillData>,
+    #[serde(default)]
+    pub fee: Option<WsFeeData>,
+}
+
+impl WalletEventPayload {
+    pub fn venue_ts_ns(&self) -> Option<Timestamp> {
+        let ms = self.timestamp_ms.or(self.timestamp);
+        if let Some(raw) = ms {
+            return normalize_epoch_to_ns(raw);
+        }
+        self.created_at.as_deref().and_then(parse_rfc3339_to_ns)
+    }
+
+    pub fn reject_detail(&self) -> String {
+        self.message
+            .clone()
+            .or_else(|| self.reason.clone())
+            .or_else(|| self.code.clone())
+            .unwrap_or_else(|| "order not accepted".to_owned())
+    }
+}
+
+/// Decoded inbound Predict private WebSocket frame.
+#[derive(Clone, Debug)]
+pub enum PredictWsFrame {
+    Heartbeat(i64),
+    SystemReconnect,
+    SubscribeResponse {
+        request_id: Option<u64>,
+        success: bool,
+        error: Option<String>,
+    },
+    WalletEvent(WalletEventPayload),
+    Ignored,
+}
+
+/// Parse a raw Predict private WS text frame with zero `serde_json::Value`.
+pub fn parse_ws_frame(text: &str) -> Result<PredictWsFrame, String> {
+    let env: RawWsEnvelope<'_> =
+        serde_json::from_str(text).map_err(|e| format!("malformed Predict WS JSON: {e}"))?;
+    match env.msg_type {
+        Some("R") => {
+            let error = env.error.and_then(|raw| {
+                if let Ok(s) = serde_json::from_str::<String>(raw.get()) {
+                    Some(s)
+                } else if let Ok(obj) = serde_json::from_str::<RawWsError>(raw.get()) {
+                    obj.message.or(obj.code)
+                } else {
+                    Some(raw.get().to_owned())
+                }
+            });
+            Ok(PredictWsFrame::SubscribeResponse {
+                request_id: env.request_id,
+                success: env.success.unwrap_or(false),
+                error,
+            })
+        }
+        Some("M") => match env.topic {
+            Some("heartbeat") => {
+                let raw = env
+                    .data
+                    .ok_or_else(|| "Predict WS heartbeat missing data".to_owned())?;
+                let ts: i64 = serde_json::from_str(raw.get())
+                    .map_err(|e| format!("invalid Predict WS heartbeat data: {e}"))?;
+                Ok(PredictWsFrame::Heartbeat(ts))
+            }
+            Some("system.reconnect") => Ok(PredictWsFrame::SystemReconnect),
+            Some(topic) if topic.starts_with("predictWalletEvents/") => {
+                let raw = env
+                    .data
+                    .ok_or_else(|| "Predict walletEvent missing data".to_owned())?;
+                let payload: WalletEventPayload = serde_json::from_str(raw.get())
+                    .map_err(|e| format!("invalid Predict walletEvent payload: {e}"))?;
+                Ok(PredictWsFrame::WalletEvent(payload))
+            }
+            _ => Ok(PredictWsFrame::Ignored),
+        },
+        _ => Ok(PredictWsFrame::Ignored),
+    }
+}
+
+
+pub(super) fn normalize_epoch_to_ns(raw: i64) -> Option<Timestamp> {
+    let v = u64::try_from(raw).ok()?;
+    if v == 0 {
+        return None;
+    }
+    if v > 1_000_000_000_000_000 {
+        Some(v)
+    } else if v > 1_000_000_000_000 {
+        v.checked_mul(1_000_000)
+    } else {
+        v.checked_mul(1_000_000_000)
+    }
+}
+
+pub(super) fn parse_rfc3339_to_ns(raw: &str) -> Option<Timestamp> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .and_then(|dt| dt.timestamp_nanos_opt())
+        .and_then(|ns| u64::try_from(ns).ok())
+}
+

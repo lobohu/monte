@@ -299,6 +299,15 @@ Polymarket, QFEX, Kalshi, or Travix venue shares its key with nothing.
   `websocket_url`, `api_key_env` (default `KALSHI_API_KEY_ID`),
   `private_key_env` (default `KALSHI_PRIVATE_KEY_PEM`), and
   `shutdown_grace_secs`; see [Kalshi Order Entry](../venues/order-entry/kalshi.md).
+- `Predict`: `instrument` (`PREDICT.<SLUG>_<OUTCOME>_<HASH8>`), `market_id`
+  (positive Predict.fun market ID), `tick_size`, `target_base_quantity`, and
+  optionally `network` (`mainnet` or `testnet`), `wallet_type` (`eoa` or
+  `predict_account`), `predict_account_address` (required for
+  `predict_account`), `builder_code`, `rpc_url` (BSC JSON-RPC for USDT balance
+  telemetry), `api_key_env` (default `PREDICT_API_KEY`, Mainnet only),
+  `private_key_env` (default `STRATEGY_PRIVATE_KEY`), `shutdown_grace_secs`,
+  `max_order_quantity`, and `max_order_quote_notional`; see
+  [Predict.fun Order Entry](../venues/order-entry/predict.md).
 - `Travix`: `instrument`, `pair_name` (contract pair symbol such as `MON-USDC`),
   `tick_size`, and optionally `network` (`mainnet` or `staging`), `rest_url`,
   `websocket_url`, `leverage`, `margin_type` (`1` isolated or `2` cross),
@@ -318,7 +327,7 @@ Polymarket, QFEX, Kalshi, or Travix venue shares its key with nothing.
   `max_order_quote_notional`, and `private_key_env`; see
   [UNIV4 Order Entry](../venues/order-entry/univ4.md).
 - `Kuru2`, `Crystal`, `Kraken`, `Extended` spot, `Okx` spot, `Binance` spot, `Based` spot,
-  `Bybit` spot, `Coinbase`, `Univ3`, `Univ4`, and `Polymarket` also take
+  `Bybit` spot, `Coinbase`, `Univ3`, `Univ4`, `Polymarket`, and `Predict` also take
   `target_base_quantity`, the base balance the account holds when flat. Required
   to trade live: the run starts at the account's base balance minus it. See
   [Position At Startup](../operations/live-strategies.md#position-at-startup).
@@ -417,15 +426,15 @@ Top-level simulation fields:
 | `init_ns` | no | Warmup timestamp. Must be less than or equal to `start_ns`. |
 | `default_tick_size` | yes | Positive default tick size. |
 | `tick_sizes` | no | Instrument-specific tick-size overrides. |
-| `size_steps` | no | Instrument-specific size steps: every size a reducing actor sends is a whole number of one. Defaults to the instrument's recording (KURU2 and Kuru `size_precision`, Aftermath Perps `lot_size`, HelloTrade `quantity_increment` or else `quantity_precision`, Hyperliquid `sz_decimals`, Lighter `size_decimals`, Extended `size_step`, Kraken `qty_precision`, OKX `lot_size * contract_value`, Binance and Based `step_size`, Bitget and Bybit `qty_step`, Coinbase `base_increment`, Polymarket 0.01-share lot, QFEX `quantity_step`, Travix `quantity_step`). |
-| `min_order_notionals` | no | Instrument-specific minimum order values, in quote currency (`notional = price × quantity`). Defaults to the instrument's recording (KURU2 `min_quote_notional`, Crystal `min_size`, Lighter `min_quote_amount`, Kraken `min_quote_amount`, Binance and Based `min_notional`, Bitget and Bybit `min_notional`, Coinbase `quote_min_size`, Travix `min_notional`), where its segments carry it, and for Hyperliquid to the live order entry minimum (10 USDC for main-dex perps, 1 USDC for HIP-4 outcomes). |
+| `size_steps` | no | Instrument-specific size steps: every size a reducing actor sends is a whole number of one. Defaults to the instrument's recording (KURU2 and Kuru `size_precision`, Aftermath Perps `lot_size`, HelloTrade `quantity_increment` or else `quantity_precision`, Hyperliquid `sz_decimals`, Lighter `size_decimals`, Extended `size_step`, Kraken `qty_precision`, OKX `lot_size * contract_value`, Binance and Based `step_size`, Bitget and Bybit `qty_step`, Coinbase `base_increment`, Polymarket 0.01-share lot, Predict 0.01-share lot, QFEX `quantity_step`, Travix `quantity_step`). |
+| `min_order_notionals` | no | Instrument-specific minimum order values, in quote currency (`notional = price × quantity`). Defaults to the instrument's recording (KURU2 `min_quote_notional`, Crystal `min_size`, Lighter `min_quote_amount`, Kraken `min_quote_amount`, Binance and Based `min_notional`, Bitget and Bybit `min_notional`, Coinbase `quote_min_size`, Predict 1.0 USDT bid minimum, Travix `min_notional`), where its segments carry it, and for Hyperliquid to the live order entry minimum (10 USDC for main-dex perps, 1 USDC for HIP-4 outcomes). |
 | `fees_bps` | no | Instrument-to-fees map, in bps of notional (`price × quantity`), e.g. `{"KURU2.MONUSDC": {"maker": 0, "taker": 1}}` (`maker` = passive resting fill, `taker` = aggressive crossing fill); a negative fee is a rebate (the venue pays you). Each simulated instrument's fees default to its venue's lowest-volume tier (`default_fee_bps` in `crates/venues/src/fees.rs`, or the selected `account_type` tier on Lighter); a side given replaces that side's default. An instrument with no default must give both. Each must be below 100 bps in magnitude, and name a simulated instrument. |
 | `gas` | no | KURU2 instrument-to-gas map, for `direct` order entry. An instrument not listed pays no gas. See [Gas](#gas). |
 | `simulator` | yes unless `simulators` is used | Single executable-instrument simulator config. |
 | `simulators` | yes unless `simulator` is used | Multiple simulator configs. Use either `simulator` or `simulators`, not both. |
 | `output` | no | Output paths for single-case specs. |
 
-A simulated instrument also takes its minimum order quantity from its recording (Kuru `min_size`, HelloTrade `min_quantity`, Lighter `min_base_amount`, Extended `min_order_size`, Kraken `min_base_amount`, OKX `min_size * contract_value`, Binance and Based `min_qty`, Bitget `min_size`, Bybit `min_order_qty`, Coinbase `base_min_size`, Polymarket `min_order_size`, QFEX `min_quantity`, Travix `min_quantity`), where its segments carry it.
+A simulated instrument also takes its minimum order quantity from its recording (Kuru `min_size`, HelloTrade `min_quantity`, Lighter `min_base_amount`, Extended `min_order_size`, Kraken `min_base_amount`, OKX `min_size * contract_value`, Binance and Based `min_qty`, Bitget `min_size`, Bybit `min_order_qty`, Coinbase `base_min_size`, Polymarket `min_order_size`, Predict 1.0-share GTD minimum, QFEX `min_quantity`, Travix `min_quantity`), where its segments carry it.
 
 ### Gas
 
@@ -457,7 +466,7 @@ are split into calls as live KURU2 order entry splits them.
 
 `instrument` must be on an order-by-order venue (Kuru, KURU2,
 Crystal, Aftermath Perps) or a level venue (Binance, Bitget, Bybit, Coinbase, Extended, Gate,
-HelloTrade, Hyperliquid, Kraken, Lighter, OKX, Polymarket, QFEX; see
+HelloTrade, Hyperliquid, Kraken, Lighter, OKX, Polymarket, Predict, QFEX; see
 [Level Venues](../concepts/simulator-fill-model/level-venues.md)); strategy
 simulation rejects any other.
 

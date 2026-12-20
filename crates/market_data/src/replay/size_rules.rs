@@ -119,6 +119,7 @@ fn recorded(market_data_root: &Path, instrument: &str) -> Result<Option<Recorded
         }
         "EXTENDED" => ("extended/spot/events", extended_rules),
         "POLYMARKET" => ("polymarket/events", polymarket_rules),
+        "PREDICT" => ("predict/events", predict_rules),
         "KALSHI" if symbol.starts_with("PERP.") => ("kalshi/perp/events", kalshi_rules),
         "KALSHI" => ("kalshi/event/events", kalshi_rules),
         _ => return Ok(None),
@@ -331,6 +332,17 @@ fn based_rules(definition: &Value) -> Result<RecordedSizeRules> {
 /// Polymarket outcome shares size in 0.01-share lots (2 decimal places across
 /// every tick size in `ROUNDING_CONFIG`) and enforce `min_order_size` from the
 /// recorded market definition.
+/// Predict.fun outcome shares size in 0.01-share lots (`size_units = 100.0`),
+/// with a 1.0-share GTD minimum quantity and 1.0 USDT minimum bid notional,
+/// matching `predict_order_rules` in `monte_runtime::order_rules`.
+fn predict_rules(_definition: &Value) -> Result<RecordedSizeRules> {
+    Ok(RecordedSizeRules {
+        size_units: Some(100.0),
+        min_notional: Some(1.0),
+        min_quantity: Some(1.0),
+    })
+}
+
 fn polymarket_rules(definition: &Value) -> Result<RecordedSizeRules> {
     let min_quantity = decimal_field(definition, "min_order_size")?
         .map(|min| {

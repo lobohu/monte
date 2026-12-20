@@ -358,6 +358,7 @@ pub(crate) fn find_primary_market_dir(
         "LIGHTER" => &["lighter/perp/events", "lighter/spot/events"],
         "OKX" => &["okx/spot/events", "okx/swap/events"],
         "POLYMARKET" => &["polymarket/events"],
+        "PREDICT" => &["predict/events"],
         "UPBIT" => &["upbit/events"],
         _ => return Ok(None),
     };

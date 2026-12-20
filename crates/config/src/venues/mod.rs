@@ -13,6 +13,7 @@ pub(crate) mod kuru;
 pub(crate) mod lighter;
 pub(crate) mod okx;
 pub(crate) mod polymarket;
+pub(crate) mod predict;
 pub(crate) mod qfex;
 pub(crate) mod travix;
 
@@ -57,6 +58,9 @@ pub use polymarket::{
     DEFAULT_POLYMARKET_API_KEY_ENV, DEFAULT_POLYMARKET_API_PASSPHRASE_ENV,
     DEFAULT_POLYMARKET_API_SECRET_ENV, PolymarketNetworkConfig, PolymarketSignatureTypeConfig,
     PolymarketVenueConfig,
+};
+pub use predict::{
+    DEFAULT_PREDICT_API_KEY_ENV, PredictNetworkConfig, PredictVenueConfig, PredictWalletTypeConfig,
 };
 pub use qfex::{DEFAULT_QFEX_API_KEY_ENV, DEFAULT_QFEX_API_SECRET_ENV, QfexVenueConfig};
 pub use travix::{TravixNetworkConfig, TravixVenueConfig};

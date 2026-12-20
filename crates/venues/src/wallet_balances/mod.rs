@@ -120,6 +120,8 @@ pub enum BalanceSource {
     },
     /// Polymarket CLOB account (authenticated via L2 HMAC-SHA256).
     Polymarket(crate::polymarket::PolymarketBalanceParams),
+    /// Predict.fun CLOB account (authenticated via wallet JWT + optional BSC RPC).
+    Predict(crate::predict::PredictBalanceParams),
     /// QFEX perpetual account (authenticated via HMAC-SHA256 headers).
     Qfex(crate::qfex::QfexBalanceParams),
     Kalshi(crate::kalshi::KalshiBalanceParams),
@@ -160,6 +162,7 @@ impl BalanceReader {
             | BalanceSource::Bitget { .. }
             | BalanceSource::Coinbase { .. }
             | BalanceSource::Polymarket(_)
+            | BalanceSource::Predict(_)
             | BalanceSource::Qfex(_)
             | BalanceSource::Kalshi(_)
             | BalanceSource::Travix { .. } => {
@@ -187,6 +190,9 @@ impl BalanceReader {
             }
             BalanceSource::Polymarket(params) => {
                 crate::polymarket::read_polymarket_wallet_balances(params).map_err(EvmError::new)
+            }
+            BalanceSource::Predict(params) => {
+                crate::predict::read_predict_wallet_balances(params).map_err(EvmError::new)
             }
             BalanceSource::Qfex(params) => {
                 crate::qfex::rest::read_wallet_balances_blocking(params)

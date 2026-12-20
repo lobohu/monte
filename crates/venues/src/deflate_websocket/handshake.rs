@@ -1,10 +1,9 @@
-//! RFC 6455 + RFC 7692 (`permessage-deflate`) client WebSocket handshake over
-//! [`ReadStamped<TcpStream>`].
+//! Generic RFC 6455 + RFC 7692 (`permessage-deflate`) client WebSocket
+//! handshake over any `AsyncRead + AsyncWrite + Unpin` transport.
 
-use super::{DeflateWebSocket, INFLATE_SCRATCH_BYTES, StampedIo};
-use crate::recorder_websocket::{
-    ReceiveClock, WEBSOCKET_READ_BUFFER_BYTES, connect_read_stamped_tcp,
-};
+use super::{DeflateWebSocket, INFLATE_SCRATCH_BYTES, WsIo};
+use std::future::Future;
+use tokio::net::TcpStream;
 use base64::Engine as _;
 use flate2::Decompress;
 use rand::RngCore as _;
@@ -12,7 +11,7 @@ use rustls::pki_types::ServerName;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::{
     Error as WsError,
@@ -22,7 +21,8 @@ use tokio_tungstenite::tungstenite::{
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
-pub(crate) const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_READ_BUFFER_BYTES: usize = 64 * 1024;
 
 fn rustls_client_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
@@ -40,7 +40,7 @@ fn rustls_client_config() -> Arc<rustls::ClientConfig> {
     }))
 }
 
-pub(super) fn expected_accept_key(client_key: &str) -> String {
+pub fn expected_accept_key(client_key: &str) -> String {
     let mut input = Vec::with_capacity(client_key.len() + WS_GUID.len());
     input.extend_from_slice(client_key.as_bytes());
     input.extend_from_slice(WS_GUID.as_bytes());
@@ -48,7 +48,7 @@ pub(super) fn expected_accept_key(client_key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(digest.as_ref())
 }
 
-pub(super) fn format_host_header(host: &str, port: u16, default_port: u16) -> String {
+pub fn format_host_header(host: &str, port: u16, default_port: u16) -> String {
     let bracketed = if host.contains(':') {
         format!("[{host}]")
     } else {
@@ -152,7 +152,7 @@ fn parse_window_bits(raw: &str) -> Result<u8, WsError> {
 
 /// Strictly validate `Sec-WebSocket-Extensions` response header values against
 /// our single offer `permessage-deflate` (RFC 6455 §4.1 & RFC 7692 §7.1).
-pub(super) fn parse_deflate_extensions(header_values: &[String]) -> Result<(bool, bool), WsError> {
+pub fn parse_deflate_extensions(header_values: &[String]) -> Result<(bool, bool), WsError> {
     if header_values.is_empty() {
         return Ok((false, false));
     }
@@ -237,19 +237,49 @@ pub(super) fn parse_deflate_extensions(header_values: &[String]) -> Result<(bool
 }
 
 /// Connect to a WebSocket endpoint requesting RFC 7692 `permessage-deflate`
-/// over [`ReadStamped<TcpStream>`] and return `(ws, receive_clock)`.
-pub(crate) async fn connect_deflate_websocket(
+/// over a plain `TcpStream` with `TCP_NODELAY`.
+pub async fn connect_deflate_websocket(
     url_str: &str,
     extra_headers: &[(&str, &str)],
-) -> Result<(DeflateWebSocket, ReceiveClock), WsError> {
+) -> Result<DeflateWebSocket<TcpStream>, WsError> {
     connect_deflate_websocket_with_timeout(url_str, extra_headers, DEFAULT_HANDSHAKE_TIMEOUT).await
 }
 
-pub(crate) async fn connect_deflate_websocket_with_timeout(
+/// Like [`connect_deflate_websocket`], with an explicit handshake timeout.
+pub async fn connect_deflate_websocket_with_timeout(
     url_str: &str,
     extra_headers: &[(&str, &str)],
     timeout: Duration,
-) -> Result<(DeflateWebSocket, ReceiveClock), WsError> {
+) -> Result<DeflateWebSocket<TcpStream>, WsError> {
+    let (ws, ()) = connect_deflate_websocket_with(
+        url_str,
+        extra_headers,
+        timeout,
+        DEFAULT_READ_BUFFER_BYTES,
+        |host, port| async move {
+            let stream = TcpStream::connect((host.as_str(), port)).await?;
+            stream.set_nodelay(true)?;
+            Ok((stream, ()))
+        },
+    )
+    .await?;
+    Ok(ws)
+}
+
+/// Connect to a WebSocket endpoint requesting RFC 7692 `permessage-deflate`
+/// using a caller-supplied TCP transport factory (e.g. `ReadStamped<TcpStream>`).
+pub async fn connect_deflate_websocket_with<S, C, F, Fut>(
+    url_str: &str,
+    extra_headers: &[(&str, &str)],
+    timeout: Duration,
+    read_buffer_bytes: usize,
+    connect_tcp: F,
+) -> Result<(DeflateWebSocket<S>, C), WsError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = io::Result<(S, C)>>,
+{
     let parsed = url::Url::parse(url_str).map_err(|_| WsError::Url(UrlError::NoHostName))?;
     let scheme = parsed.scheme();
     let use_tls = match scheme {
@@ -303,7 +333,7 @@ pub(crate) async fn connect_deflate_websocket_with_timeout(
     req.push_str("\r\n");
 
     let handshake = async {
-        let (stamped, clock) = connect_read_stamped_tcp(&host, port).await?;
+        let (stamped, clock) = connect_tcp(host.clone(), port).await?;
         let mut io = if use_tls {
             let connector = TlsConnector::from(rustls_client_config());
             let server_name = ServerName::try_from(host.clone()).map_err(|err| {
@@ -313,9 +343,9 @@ pub(crate) async fn connect_deflate_websocket_with_timeout(
                 ))
             })?;
             let tls = connector.connect(server_name, stamped).await?;
-            StampedIo::Tls(Box::new(tls))
+            WsIo::Tls(Box::new(tls))
         } else {
-            StampedIo::Plain(stamped)
+            WsIo::Plain(stamped)
         };
 
         io.write_all(req.as_bytes()).await?;
@@ -435,7 +465,7 @@ pub(crate) async fn connect_deflate_websocket_with_timeout(
             io,
             read_buf: trailing,
             read_pos: 0,
-            read_chunk: vec![0u8; WEBSOCKET_READ_BUFFER_BYTES],
+            read_chunk: vec![0u8; read_buffer_bytes],
             write_buf: Vec::with_capacity(512),
             write_pos: 0,
             frag_opcode: None,

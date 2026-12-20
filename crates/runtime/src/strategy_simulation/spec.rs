@@ -1106,6 +1106,38 @@ mod tests {
         let spec = SimulationSpec::from_path(&simulation_path);
         std::fs::remove_dir_all(dir).unwrap();
         assert!(spec.is_ok(), "Polymarket simulator spec failed: {spec:?}");
+        // Predict has no single flat default fee, so simulation requires explicit fees_bps.
+        let pr = "PREDICT.BTC-UPDOWN-5M-1797694200_UP_F5EC945B";
+        let dir2 = test_dir("predict-simulator-venue");
+        let strategy_path2 = dir2.join("strategy.json");
+        let simulation_path2 = dir2.join("simulation.json");
+        std::fs::write(&strategy_path2, minimal_strategy_json()).unwrap();
+        std::fs::write(
+            &simulation_path2,
+            format!(
+                r#"{{
+              "strategy_path": "strategy.json",
+              "market_data_root": "/data/market_data",
+              "instruments": ["KURU1.MONUSDC", "{pr}"],
+              "start_ns": 1,
+              "end_ns": 2,
+              "default_tick_size": 0.01,
+              "fees_bps": {{"{pr}": {{"maker": 0, "taker": 0}}}},
+              "simulators": [
+                {{"instrument": "KURU1.MONUSDC", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}},
+                {{"instrument": "{pr}", "submit_latency_to_md_ms": 0, "cancel_latency_to_md_ms": 0}}
+              ],
+              "output": {{
+                "actions_csv": "actions.csv",
+                "responses_csv": "responses.csv"
+              }}
+            }}"#
+            ),
+        )
+        .unwrap();
+        let spec2 = SimulationSpec::from_path(&simulation_path2);
+        std::fs::remove_dir_all(dir2).unwrap();
+        assert!(spec2.is_ok(), "Predict simulator spec failed: {spec2:?}");
     }
 
     #[test]

@@ -2361,6 +2361,48 @@ class StrategySimulationTests(unittest.TestCase):
                     f"Polymarket simulation fixture mismatch in {name}",
                 )
 
+    def test_predict_btcupdown5m_up_simulation_matches_fixtures(self) -> None:
+        """PREDICT.BTC-UPDOWN-5M-1797694200_UP_F5EC945B, a level venue sending
+        full orderbook snapshots over RFC 7692 permessage-deflate WS without a
+        standalone trade feed. A post-only cancel-then-submit Quoter over 73 s
+        of 2026-12-19 live data produces 19 passive fills (95.0 shares at 0 bps
+        maker fee) and exercises recorded size/notional rules and post-only
+        rejections.
+        """
+        fixture = self.FIXTURES / "simulations" / "predict_btcupdown5m_up_2026-12-19"
+        spec = json.loads((fixture / "simulation.json").read_text(encoding="utf-8"))
+        with TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "strategy.json").write_text(
+                (fixture / "strategy.json").read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            spec["market_data_root"] = str(self.FIXTURES / "market_data")
+            spec["output"] = {
+                "actions_csv": str(tmp / "actions.csv"),
+                "responses_csv": str(tmp / "responses.csv"),
+                "fills_csv": str(tmp / "fills.csv"),
+                "states_csv": str(tmp / "states.csv"),
+            }
+            spec_path = tmp / "simulation.json"
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            result = run_strategy_simulation_binary(spec_path, self.REPO_ROOT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            summary = json.loads(result.stdout)
+            stats = summary["instr_stats"][
+                "PREDICT.BTC-UPDOWN-5M-1797694200_UP_F5EC945B"
+            ]
+            self.assertEqual(stats["num_fills"], 19)
+            self.assertAlmostEqual(stats["pass_volume"], 95.0, places=6)
+            self.assertEqual(stats["aggr_volume"], 0.0)
+            self.assertEqual(stats["num_submit_rejects"], 13)
+            for name in ("actions.csv", "responses.csv", "fills.csv", "states.csv"):
+                self.assertEqual(
+                    (tmp / name).read_text(encoding="utf-8"),
+                    (fixture / name).read_text(encoding="utf-8"),
+                    f"Predict simulation fixture mismatch in {name}",
+                )
+
     def test_qfex_aaplusdp_simulation_matches_fixtures(self) -> None:
         """QFEX.AAPLUSDP, a level venue sending full 20-level snapshots every
         500 ms with real-time trades leading the book. A post-only modify

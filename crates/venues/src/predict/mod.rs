@@ -28,6 +28,21 @@
 //! always `false`). Every Predict.fun order book sizes directly in outcome
 //! shares (base units), so `PREDICT` is in `BASE_UNIT_VENUES`.
 
+pub mod live;
+pub mod orders;
+pub mod rest;
+pub mod signing;
+pub mod units;
+
+pub use live::{
+    PredictBalanceParams, PredictLiveConfig, connect_predict_live_venue,
+    read_predict_wallet_balances,
+};
+pub use rest::{PredictApiKey, PredictMarketInfo};
+pub use signing::{PredictNetwork, PredictSigner, PredictWalletType};
+
+#[cfg(test)]
+mod order_entry_tests;
 #[cfg(test)]
 mod tests;
 

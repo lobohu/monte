@@ -1740,6 +1740,7 @@ dependencies = [
  "socket2",
  "tikv-jemallocator",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -1811,6 +1812,7 @@ dependencies = [
  "bcs",
  "chrono",
  "ed25519-dalek",
+ "flate2",
  "futures-util",
  "getrandom 0.3.4",
  "goldilocks-crypto",
@@ -1828,6 +1830,7 @@ dependencies = [
  "rand_core 0.6.4",
  "reqwest",
  "ring",
+ "rustls",
  "secp256k1",
  "serde",
  "serde_json",
@@ -1840,8 +1843,11 @@ dependencies = [
  "sui-rpc",
  "sui-sdk-types",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tonic",
+ "url",
+ "webpki-roots 0.26.11",
  "zeroize",
 ]
 

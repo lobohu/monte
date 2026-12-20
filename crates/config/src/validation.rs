@@ -1102,7 +1102,7 @@ fn validate_separate_signing_keys(
             format!(
                 "{} all sign with {name}, and their nonces would collide; give each venue \
                  that sends its own transactions (Crystal, Kuru2 direct, Univ3, Univ4) or trades \
-                 HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, Extended, Coinbase, Travix, or Polymarket its own key. A Kuru2 venue through Relay may share \
+                 HelloTrade, Hyperliquid, Kraken, Lighter, Atlas, Extended, Coinbase, Travix, Polymarket, or Predict its own key. A Kuru2 venue through Relay may share \
                  one",
                 paths.join(", ")
             ),
@@ -1201,6 +1201,21 @@ fn validate_separate_signing_keys(
         },
         errors,
     );
+    validate_distinct_api_key_envs(
+        venues,
+        listed_venues,
+        "api_key_env",
+        |venue| match venue {
+            VenueConfig::Predict(p) if !p.is_testnet() => Some(p.api_key_env()),
+            _ => None,
+        },
+        |paths, name| {
+            format!(
+                "{paths} all use Predict API key {name}; give each Predict venue its own API key and account"
+            )
+        },
+        errors,
+    );
     crate::venues::bitget::validate_bitget_multi_venue(venues, listed_venues, errors);
     crate::venues::qfex::validate_qfex_multi_venue(venues, listed_venues, errors);
     crate::venues::kalshi::validate_kalshi_multi_venue(venues, listed_venues, errors);
@@ -1280,6 +1295,9 @@ pub(crate) fn validate_venue(venue: &VenueConfig, errors: &mut Vec<ValidationErr
         }
         VenueConfig::Polymarket(config) => {
             crate::venues::polymarket::validate_polymarket_venue(config, errors)
+        }
+        VenueConfig::Predict(config) => {
+            crate::venues::predict::validate_predict_venue(config, errors)
         }
         VenueConfig::Univ3(config) => crate::venues::clmm::validate_univ3_venue(config, errors),
         VenueConfig::Univ4(config) => crate::venues::clmm::validate_univ4_venue(config, errors),

@@ -225,7 +225,7 @@ async fn fragmented_deflate_with_interleaved_ping_and_no_context_takeover() {
 
     let (mut ws, clock) = connect_deflate_websocket(&url, &[]).await.unwrap();
     assert!(ws.deflate_enabled());
-    assert!(ws.server_no_context_takeover);
+    assert!(ws.server_no_context_takeover());
 
     let first = ws.next().await;
     let mut texts = Vec::new();

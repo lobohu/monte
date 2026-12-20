@@ -269,9 +269,10 @@ are uniform across venues:
 
 | Variable | Venues | Required | When unset |
 | --- | --- | --- | --- |
-| `STRATEGY_PRIVATE_KEY` | Kuru2, Crystal, Univ3, Univ4, Aftermath Perps, HelloTrade, Hyperliquid, Lighter, ATLAS, Extended, Kraken, Coinbase, Travix, Polymarket | Yes, or each venue's `private_key_env` (Aftermath Perps accepts Ed25519 or ML-DSA-65 `suiprivkey1...` / Base64 / 32-byte hex, plus optional `pq_private_key_env` for Hybrid multisig) | |
+| `STRATEGY_PRIVATE_KEY` | Kuru2, Crystal, Univ3, Univ4, Aftermath Perps, HelloTrade, Hyperliquid, Lighter, ATLAS, Extended, Kraken, Coinbase, Travix, Polymarket, Predict | Yes, or each venue's `private_key_env` (Aftermath Perps accepts Ed25519 or ML-DSA-65 `suiprivkey1...` / Base64 / 32-byte hex, plus optional `pq_private_key_env` for Hybrid multisig) | |
 | `EXTENDED_API_KEY` | Extended | Yes, or `api_key_env` | |
 | `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE` | Polymarket | Yes, or `api_*_env` | |
+| `PREDICT_API_KEY` | Predict (Mainnet) | Yes on Mainnet, or `api_key_env` (omitted on Testnet) | |
 | `KRAKEN_API_KEY` | Kraken | Yes, or `api_key_env` | |
 | `COINBASE_API_KEY_NAME` | Coinbase | Yes, or `api_key_name_env` | |
 | `OKX_API_KEY`, `OKX_API_SECRET`, `OKX_API_PASSPHRASE` | OKX | Yes, or `api_*_env` | |
@@ -297,6 +298,7 @@ are uniform across venues:
   `COINBASE_API_KEY_NAME` and `STRATEGY_PRIVATE_KEY` (the CDP private key);
   Polymarket needs `STRATEGY_PRIVATE_KEY` (Polygon EVM key) and
   `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE`;
+  Predict needs `STRATEGY_PRIVATE_KEY` (BNB Chain EVM key) and Mainnet `PREDICT_API_KEY`;
   OKX, Based, Binance, Bitget, Bybit, QFEX, and Kalshi use their own API credential variables
   instead of `STRATEGY_PRIVATE_KEY`.
 - **Monad gas fees** (`gas_limit * min(max_fee, base_fee + priority_fee)`):
@@ -358,7 +360,7 @@ are uniform across venues:
 A run that terminates without landing its cancels (for example, a fatal venue
 error while RPC is down) can leave orders resting on the book. Before trading on
 KURU2, Crystal, Aftermath Perps, HelloTrade, Hyperliquid, Kraken, Lighter, ATLAS, Based, Extended,
-OKX, Binance, Bitget, Bybit, Coinbase, Travix, or Polymarket, startup:
+OKX, Binance, Bitget, Bybit, Coinbase, Travix, Polymarket, or Predict, startup:
 
 - cancels every order its account rests in the strategy's market (on ATLAS,
   only the orders this writer placed on its nonce channel);
@@ -419,7 +421,7 @@ or short position:
 - **Perps** (Aftermath Perps, HelloTrade, Hyperliquid perps, Lighter, ATLAS, Based perps, Extended perps, OKX perps,
   Binance perps, Bitget, Bybit linear, Travix): account position in the instrument.
 - **Spot & outcomes** (KURU2, Crystal, Kraken, Extended spot, OKX spot, Binance spot, Based spot, Bybit
-  spot, Coinbase, Polymarket, Hyperliquid HIP-4 outcomes): account base balance minus `target_base_quantity` in `runtime.json`
+  spot, Coinbase, Polymarket, Predict, Hyperliquid HIP-4 outcomes): account base balance minus `target_base_quantity` in `runtime.json`
   (the base balance held when flat):
   - Fills move base balance by exact fill size, so restarts preserve inventory;
     quote deposits and price moves do not affect it.
@@ -438,7 +440,7 @@ The read uses the same venue queries as wallet balances (HelloTrade
 `positions`, Binance and Based `/api/v3/account` or `/fapi/v2/account`, Bitget
 `account/assets` and `position/current-position`, Bybit
 `wallet-balance` and `position/list`, Coinbase `accounts`, Polymarket
-`/balance-allowance`, Travix
+`/balance-allowance`, Predict `/v1/positions`, Travix
 `account/balance` and `position`, Aftermath Perps
 `/api/perpetuals/accounts/positions`, KURU2 AccountCore balances, Crystal
 deposited/wallet balances) and logs the result:
@@ -501,7 +503,7 @@ In this example, KURU2 uses Relay so both venues can sign with
   account nonce and cannot share a key with each other. KURU2 via Relay signs
   intents on separate intent nonces, so it may share a key with one direct
   on-chain venue (but not another Relay venue). Aftermath Perps, HelloTrade, Hyperliquid,
-  Kraken, Lighter, ATLAS, Extended, Coinbase, Travix, and Polymarket never share keys. Validation checks `private_key_env`
+  Kraken, Lighter, ATLAS, Extended, Coinbase, Travix, Polymarket, and Predict never share keys. Validation checks `private_key_env`
   names (default `STRATEGY_PRIVATE_KEY`), and startup checks resolved keys
   before locking. Put all keys in the strategy's single `secrets.env`.
 - **One account per Bitget venue:** before any venue is built, startup reads

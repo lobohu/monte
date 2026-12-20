@@ -526,6 +526,7 @@ pub(super) fn live_runtime(
             | VenueConfig::Qfex(_)
             | VenueConfig::Travix(_)
             | VenueConfig::Polymarket(_)
+            | VenueConfig::Predict(_)
             | VenueConfig::Kalshi(_)
             | VenueConfig::Univ3(_)
             | VenueConfig::Univ4(_) => {
@@ -675,6 +676,28 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                 by_address.entry(funder_fp).or_default().push(venue);
                 signer_addr
             }
+            VenueConfig::Predict(p) => {
+                let priv_key = strategy_key::from_env_named(venue.private_key_env())
+                    .map_err(|error| CliError::Live(format!("Predict: {error}")))?;
+                let signer_addr = strategy_key::address(&priv_key)
+                    .map_err(|error| CliError::Live(format!("Predict: {error}")))?;
+                if !p.is_testnet() {
+                    let api_key = strategy_key::from_env_named(p.api_key_env())
+                        .map_err(|error| CliError::Live(format!("Predict: {error}")))?;
+                    let api_fp = format!("predict:api:{}", strategy_key::api_key_fingerprint(&api_key));
+                    by_address.entry(api_fp).or_default().push(venue);
+                }
+                let effective_account = p
+                    .predict_account_address
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| signer_addr.to_ascii_lowercase());
+                let acct_fp = format!("predict:account:{effective_account}");
+                by_address.entry(acct_fp).or_default().push(venue);
+                signer_addr
+            }
             VenueConfig::Qfex(qfex) => {
                 let creds = crate::qfex::qfex_credentials(qfex)
                     .map_err(|error| CliError::Live(format!("QFEX: {error}")))?;
@@ -742,6 +765,12 @@ fn refuse_shared_signers(config: &RuntimeConfig) -> Result<(), CliError> {
                         }
                         VenueConfig::Polymarket(_) if address.starts_with("polymarket:funder:") => {
                             "funder_address"
+                        }
+                        VenueConfig::Predict(p) if address.starts_with("predict:api:") => {
+                            p.api_key_env()
+                        }
+                        VenueConfig::Predict(_) if address.starts_with("predict:account:") => {
+                            "predict_account_address"
                         }
                         VenueConfig::Hyperliquid(_)
                             if address.starts_with("hyperliquid:account:") =>
