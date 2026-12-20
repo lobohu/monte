@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from monte.fit_signals import PriceForNotionalFitSignal
 from monte.signal_sampling import (
     BookSampler,
     ClockSampler,
@@ -27,7 +28,14 @@ POST_MINUTE_SEED_NS = 1797694400000000000
 END_NS = 1797694411919807018
 
 
-def _sample_clock(instrument: str, start_ns: int, end_ns: int, output_path: Path) -> str:
+def _sample_clock(
+    instrument: str,
+    start_ns: int,
+    end_ns: int,
+    output_path: Path,
+    *,
+    deep_levels: bool = False,
+) -> str:
     signals = [
         BookField(instrument, "bid", "price", 0),
         BookField(instrument, "bid", "quantity", 0),
@@ -36,6 +44,20 @@ def _sample_clock(instrument: str, start_ns: int, end_ns: int, output_path: Path
         Midpoint(instrument),
         Microprice(instrument, exclude_own_orders=True),
     ]
+    if deep_levels:
+        signals.extend(
+            [
+                BookField(instrument, "bid", "price", 1),
+                BookField(instrument, "bid", "quantity", 1),
+                BookField(instrument, "ask", "price", 1),
+                BookField(instrument, "ask", "quantity", 1),
+                BookField(instrument, "bid", "price", 2),
+                BookField(instrument, "bid", "quantity", 2),
+                BookField(instrument, "ask", "price", 2),
+                BookField(instrument, "ask", "quantity", 2),
+                PriceForNotionalFitSignal(instrument, 100, max_depth_bps=25).get_signal(),
+            ]
+        )
     spec = SignalSamplingSpec(
         signals=signals,
         output_signals=signals,
@@ -97,12 +119,23 @@ class PredictSignalSamplingTests(unittest.TestCase):
 
     def test_predict_minute_snapshot_seed_matches_full_replay(self) -> None:
         """Starting replay after the 1-minute synthetic snapshot must seed the
-        exact same book state as replaying from the start of the recording."""
+        exact same book state (including L1/L2 depth and PriceForNotional) as
+        replaying from the start of the recording."""
         for instrument in (BTC_INSTRUMENT, ETH_INSTRUMENT):
             with TemporaryDirectory() as tmp:
-                full_csv = _sample_clock(instrument, START_NS, END_NS, Path(tmp) / "full.csv")
+                full_csv = _sample_clock(
+                    instrument,
+                    START_NS,
+                    END_NS,
+                    Path(tmp) / "full.csv",
+                    deep_levels=True,
+                )
                 seeded_csv = _sample_clock(
-                    instrument, POST_MINUTE_SEED_NS, END_NS, Path(tmp) / "seeded.csv"
+                    instrument,
+                    POST_MINUTE_SEED_NS,
+                    END_NS,
+                    Path(tmp) / "seeded.csv",
+                    deep_levels=True,
                 )
 
             full_rows = [
@@ -112,6 +145,14 @@ class PredictSignalSamplingTests(unittest.TestCase):
             ]
             seeded_rows = list(csv.DictReader(seeded_csv.splitlines()))
             self.assertGreaterEqual(len(seeded_rows), 10, f"{instrument} needs >= 10 post-seed rows")
+            # Confirm deeper book levels are genuinely populated (non-empty) in the comparison.
+            self.assertTrue(
+                any(
+                    row.get("best_bid_price_2") and row.get("best_ask_price_2")
+                    for row in seeded_rows
+                ),
+                f"{instrument} should have L2 depth populated after minute seed",
+            )
             self.assertEqual(
                 seeded_rows,
                 full_rows,

@@ -4,6 +4,7 @@
 use crate::level_events::{Level, LevelPayload};
 use crate::recorder_common::timestamp_ms_to_ns;
 use anyhow::{Context, Result, anyhow, bail};
+use monte_venues::predict::validate_market_id;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
@@ -93,6 +94,11 @@ where
                 }
                 if size > 0.0 {
                     out.push(Level { price, size });
+                } else {
+                    // Drop any earlier positive entry at the same price in this
+                    // frame so a trailing `[price, 0.0]` never leaves a ghost level.
+                    let bits = price.to_bits();
+                    out.retain(|level| level.price.to_bits() != bits);
                 }
             }
             Ok(out)
@@ -249,6 +255,7 @@ pub(crate) fn parse_frame(text: &str) -> Result<ParsedFrame> {
                 let topic_market_id: u64 = id_str.parse().with_context(|| {
                     format!("invalid Predict orderbook topic market id in {topic:?}")
                 })?;
+                validate_market_id(topic_market_id).map_err(|err| anyhow!("{err}"))?;
                 let raw_data = env
                     .data
                     .ok_or_else(|| anyhow!("Predict orderbook message missing data"))?;
@@ -258,6 +265,15 @@ pub(crate) fn parse_frame(text: &str) -> Result<ParsedFrame> {
                     bail!(
                         "Predict orderbook topic market_id {topic_market_id} != payload marketId {}",
                         data.market_id
+                    );
+                }
+                if data.update_timestamp_ms < 0
+                    || (data.update_timestamp_ms == 0
+                        && (!data.bids.is_empty() || !data.asks.is_empty()))
+                {
+                    bail!(
+                        "Predict orderbook updateTimestampMs must be positive (0 is only valid for empty pre-open books), got {}",
+                        data.update_timestamp_ms
                     );
                 }
                 let timestamp_ns = timestamp_ms_to_ns("Predict", data.update_timestamp_ms)?;

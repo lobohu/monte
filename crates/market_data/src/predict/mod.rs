@@ -2,9 +2,9 @@
 //!
 //! Connects to `wss://ws.predict.fun/ws` using [`crate::deflate_websocket`]
 //! (RFC 7692 `permessage-deflate` over [`crate::recorder_websocket::ReadStamped<TcpStream>`]),
-//! subscribing to `predictOrderbook/{marketId}` with one `subscribe` request
-//! per market (Predict.fun ignores additional topics in a multi-topic `params`
-//! array) and echoing every server `heartbeat` frame.
+//! subscribing/unsubscribing to `predictOrderbook/{marketId}` with one request
+//! per market (Predict.fun silently drops topics after `params[0]` on both
+//! `subscribe` and `unsubscribe`) and echoing every server `heartbeat` frame.
 //!
 //! Each `predictOrderbook/{marketId}` message delivers a full aggregated book
 //! snapshot denominated in the market's primary outcome (`indexSet == 1`, e.g.
@@ -29,26 +29,28 @@ use crate::live_publish::{
 use crate::local_book::LocalBook;
 use crate::recorded_instruments::RECORDED_INSTRUMENTS_ENV;
 use crate::recorder_common::{
-    IMAGE_TICK, ShutdownSignal, next_image_ns, now_timestamp_ns, optional_string_value,
-    periodic_images_enabled,
+    IMAGE_TICK, ShutdownSignal, next_image_ns, now_timestamp_ns, optional_long_value,
+    optional_string_value, periodic_images_enabled,
 };
 use crate::recorder_websocket::{DEFAULT_SILENCE_LIMIT, drain_ready_frames, skip_interval};
 use crate::rotating_writer::{RotatingAvroWriter, RotatingWriterSpec};
 use anyhow::{Context, Result, bail};
 use apache_avro::{Codec, Schema, types::Value};
-use config::{Config, MarketConfig};
+use config::{Config, ConfigRefresh, MarketConfig};
 use futures_util::{Sink, SinkExt, StreamExt};
 use monte_venues::predict;
 use parse::{LastOrderSettledMeta, OrderbookMsg, ParsedFrame, PredictPayload, parse_frame};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::time::{Duration, Instant, sleep_until};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 const PREDICT_SCHEMA_JSON: &str = include_str!("../../schemas/predict_market_event.avsc");
 const SILENCE_LIMIT: Duration = DEFAULT_SILENCE_LIMIT;
+const SUBSCRIBE_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_ROTATE_TICK: Duration = Duration::from_secs(1);
 
 fn predict_schema() -> &'static Schema {
     static SCHEMA: OnceLock<Schema> = OnceLock::new();
@@ -56,13 +58,6 @@ fn predict_schema() -> &'static Schema {
         Schema::parse_str(PREDICT_SCHEMA_JSON)
             .expect("bundled predict_market_event.avsc must be valid Avro schema")
     })
-}
-
-fn optional_long_value(val: Option<i64>) -> Value {
-    match val {
-        Some(n) => Value::Union(1, Box::new(Value::Long(n))),
-        None => Value::Union(0, Box::new(Value::Null)),
-    }
 }
 
 pub async fn run_from_env() -> Result<()> {
@@ -76,19 +71,36 @@ pub async fn run_from_env() -> Result<()> {
     run_result.and(finish_result)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingKind {
+    Subscribe,
+    Unsubscribe,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingRequest {
+    market_id: u64,
+    kind: PendingKind,
+    sent_at: Instant,
+}
+
 struct Recorder {
     data_dir: PathBuf,
     ws_url: String,
     api_key: Option<String>,
     run_seconds: Option<Duration>,
     segment_duration: Option<Duration>,
+    silence_limit: Duration,
+    ack_timeout: Duration,
+    rotate_tick_interval: Duration,
     avro_codec: Codec,
     schema: &'static Schema,
     publisher: BestEffortNatsPublisher,
     publisher_session_id: String,
     markets: HashMap<u64, MarketRuntime>,
+    tracked_market_ids: Arc<Mutex<HashSet<u64>>>,
     next_request_id: u64,
-    pending_subscribes: BTreeMap<u64, u64>,
+    pending_requests: BTreeMap<u64, PendingRequest>,
     pending_heartbeats: Vec<i64>,
 }
 
@@ -107,6 +119,7 @@ impl Recorder {
         let publisher_session_id = new_publisher_session_id("predict_recorder");
 
         let mut markets = HashMap::with_capacity(config.markets.len());
+        let mut tracked_ids = HashSet::with_capacity(config.markets.len());
         for market in config.markets {
             let market_id = market.market_id;
             let runtime = MarketRuntime::new(
@@ -120,6 +133,7 @@ impl Recorder {
                 &publisher_session_id,
             )?;
             markets.insert(market_id, runtime);
+            tracked_ids.insert(market_id);
         }
 
         Ok(Self {
@@ -128,13 +142,17 @@ impl Recorder {
             api_key: config.api_key,
             run_seconds: config.run_seconds,
             segment_duration: config.segment_duration,
+            silence_limit: SILENCE_LIMIT,
+            ack_timeout: SUBSCRIBE_ACK_TIMEOUT,
+            rotate_tick_interval: DEFAULT_ROTATE_TICK,
             avro_codec,
             schema,
             publisher,
             publisher_session_id,
             markets,
+            tracked_market_ids: Arc::new(Mutex::new(tracked_ids)),
             next_request_id: 1,
-            pending_subscribes: BTreeMap::new(),
+            pending_requests: BTreeMap::new(),
             pending_heartbeats: Vec::new(),
         })
     }
@@ -165,19 +183,27 @@ impl Recorder {
         let stop_at = self.run_seconds.map(|duration| Instant::now() + duration);
         let mut last_message = Instant::now();
         let mut image_tick = skip_interval(IMAGE_TICK);
-        let mut rotate_tick = skip_interval(Duration::from_secs(1));
-        let mut config_refresh =
-            spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], Config::from_env)?;
+        let mut rotate_tick = skip_interval(self.rotate_tick_interval);
+        let tracked_for_watcher = Arc::clone(&self.tracked_market_ids);
+        let mut config_refresh = spawn_config_watcher(&[RECORDED_INSTRUMENTS_ENV], move || {
+            let tracked_snapshot = tracked_for_watcher
+                .lock()
+                .expect("tracked_market_ids lock poisoned")
+                .clone();
+            async move { Config::load_refresh_from_env(&tracked_snapshot).await }
+        })?;
 
         loop {
             tokio::select! {
                 _ = rotate_tick.tick() => {
-                    if last_message.elapsed() > SILENCE_LIMIT {
+                    let now = Instant::now();
+                    if last_message.elapsed() > self.silence_limit {
                         bail!(
                             "Predict websocket silent for {:?}",
                             last_message.elapsed()
                         );
                     }
+                    self.check_pending_acks(now)?;
                     let now_ns = now_timestamp_ns()?;
                     self.close_expired_writers(now_ns)?;
                 }
@@ -205,12 +231,67 @@ impl Recorder {
                         self.handle_text(text, ts)
                     })
                     .await?;
-                    self.send_pending_heartbeats(&mut ws).await?;
                 }
             }
+            // Flush live NATS batches and release held Avro rows BEFORE
+            // awaiting any outbound heartbeat echo on the WebSocket.
             self.flush_live()?;
+            self.send_pending_heartbeats(&mut ws).await?;
         }
 
+        Ok(())
+    }
+
+    fn check_pending_acks(&self, now: Instant) -> Result<()> {
+        for (&request_id, req) in &self.pending_requests {
+            let elapsed = now.saturating_duration_since(req.sent_at);
+            if elapsed > self.ack_timeout {
+                bail!(
+                    "Predict {:?} request {request_id} (market {}) timed out waiting for ACK after {:?}",
+                    req.kind,
+                    req.market_id,
+                    elapsed
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_topic_requests<S>(
+        &mut self,
+        ws: &mut S,
+        method: &str,
+        kind: PendingKind,
+        market_ids: &[u64],
+    ) -> Result<()>
+    where
+        S: Sink<Message, Error = WsError> + Unpin,
+    {
+        // Predict.fun silently drops topics after params[0] on both subscribe
+        // and unsubscribe, so send one request per market topic.
+        let now = Instant::now();
+        for &market_id in market_ids {
+            let request_id = self.next_request_id;
+            self.next_request_id += 1;
+            self.pending_requests.insert(
+                request_id,
+                PendingRequest {
+                    market_id,
+                    kind,
+                    sent_at: now,
+                },
+            );
+            let body = json!({
+                "method": method,
+                "requestId": request_id,
+                "params": [format!("predictOrderbook/{market_id}")],
+            });
+            ws.send(Message::Text(body.to_string().into()))
+                .await
+                .with_context(|| {
+                    format!("failed to send Predict {method} for market {market_id}")
+                })?;
+        }
         Ok(())
     }
 
@@ -218,24 +299,16 @@ impl Recorder {
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
-        // Predict.fun silently drops topics after params[0], so subscribe with
-        // one request per market topic.
-        for &market_id in market_ids {
-            let request_id = self.next_request_id;
-            self.next_request_id += 1;
-            self.pending_subscribes.insert(request_id, market_id);
-            let body = json!({
-                "method": "subscribe",
-                "requestId": request_id,
-                "params": [format!("predictOrderbook/{market_id}")],
-            });
-            ws.send(Message::Text(body.to_string().into()))
-                .await
-                .with_context(|| {
-                    format!("failed to send Predict subscribe for market {market_id}")
-                })?;
-        }
-        Ok(())
+        self.send_topic_requests(ws, "subscribe", PendingKind::Subscribe, market_ids)
+            .await
+    }
+
+    async fn unsubscribe_markets<S>(&mut self, ws: &mut S, market_ids: &[u64]) -> Result<()>
+    where
+        S: Sink<Message, Error = WsError> + Unpin,
+    {
+        self.send_topic_requests(ws, "unsubscribe", PendingKind::Unsubscribe, market_ids)
+            .await
     }
 
     async fn send_pending_heartbeats<S>(&mut self, ws: &mut S) -> Result<()>
@@ -258,43 +331,100 @@ impl Recorder {
         Ok(())
     }
 
-    async fn refresh_config<S>(&mut self, ws: &mut S, new_config: Config) -> Result<()>
+    fn sync_tracked_ids(&self) {
+        let mut guard = self
+            .tracked_market_ids
+            .lock()
+            .expect("tracked_market_ids lock poisoned");
+        guard.clear();
+        guard.extend(self.markets.keys().copied());
+    }
+
+    async fn refresh_config<S>(&mut self, ws: &mut S, refresh: ConfigRefresh) -> Result<()>
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
-        if new_config.ws_url != self.ws_url {
+        if refresh.ws_url != self.ws_url {
             eprintln!("Predict websocket URL changed; restart required to apply");
             return Ok(());
         }
-        let new_markets: Vec<MarketConfig> = new_config
+        if refresh.desired_ids.is_empty() {
+            bail!("the recorded instruments list no Predict market");
+        }
+
+        // 1. Set-difference removals: unsubscribe, flush, close writer (reclaiming
+        //    its OS thread & finalizing its Avro segment), and drop from `markets`
+        //    so no zombie minute snapshots are written.
+        let mut removed_ids: Vec<u64> = self
             .markets
-            .into_iter()
-            .filter(|m| !self.markets.contains_key(&m.market_id))
+            .keys()
+            .copied()
+            .filter(|id| !refresh.desired_ids.contains(id))
             .collect();
-        if new_markets.is_empty() {
-            return Ok(());
+        removed_ids.sort_unstable();
+
+        let mut close_error = None;
+        if !removed_ids.is_empty() {
+            self.unsubscribe_markets(ws, &removed_ids).await?;
+            let mut removed_labels = Vec::with_capacity(removed_ids.len());
+            for market_id in &removed_ids {
+                if let Some(mut runtime) = self.markets.remove(market_id) {
+                    removed_labels.push(runtime.config.instrument.clone());
+                    runtime.live.flush();
+                    if let Err(err) = runtime.writer.release()
+                        && close_error.is_none()
+                    {
+                        close_error = Some(err);
+                    }
+                    if let Err(err) = runtime.writer.close()
+                        && close_error.is_none()
+                    {
+                        close_error = Some(err);
+                    }
+                }
+            }
+            self.sync_tracked_ids();
+            eprintln!("hot-removed Predict markets: {}", removed_labels.join(", "));
+            if let Some(err) = close_error {
+                return Err(err);
+            }
         }
-        let recording_start_ns = now_timestamp_ns()?;
-        let mut added = Vec::with_capacity(new_markets.len());
-        let mut labels = Vec::with_capacity(new_markets.len());
-        for market in new_markets {
-            let market_id = market.market_id;
-            labels.push(market.instrument.clone());
-            let runtime = MarketRuntime::new(
-                market,
-                self.schema,
-                self.avro_codec,
-                self.data_dir.clone(),
-                recording_start_ns,
-                self.segment_duration,
-                self.publisher.clone(),
-                &self.publisher_session_id,
-            )?;
-            self.markets.insert(market_id, runtime);
-            added.push(market_id);
+
+        // 2. Set-difference additions: spawn writers and subscribe individually.
+        let mut new_markets: Vec<MarketConfig> = refresh
+            .added_markets
+            .into_iter()
+            .filter(|m| {
+                refresh.desired_ids.contains(&m.market_id)
+                    && !self.markets.contains_key(&m.market_id)
+            })
+            .collect();
+        new_markets.sort_unstable_by_key(|m| m.market_id);
+
+        if !new_markets.is_empty() {
+            let recording_start_ns = now_timestamp_ns()?;
+            let mut added = Vec::with_capacity(new_markets.len());
+            let mut labels = Vec::with_capacity(new_markets.len());
+            for market in new_markets {
+                let market_id = market.market_id;
+                labels.push(market.instrument.clone());
+                let runtime = MarketRuntime::new(
+                    market,
+                    self.schema,
+                    self.avro_codec,
+                    self.data_dir.clone(),
+                    recording_start_ns,
+                    self.segment_duration,
+                    self.publisher.clone(),
+                    &self.publisher_session_id,
+                )?;
+                self.markets.insert(market_id, runtime);
+                added.push(market_id);
+            }
+            self.sync_tracked_ids();
+            self.subscribe_markets(ws, &added).await?;
+            eprintln!("hot-added Predict markets: {}", labels.join(", "));
         }
-        self.subscribe_markets(ws, &added).await?;
-        eprintln!("hot-added Predict markets: {}", labels.join(", "));
         Ok(())
     }
 
@@ -310,7 +440,7 @@ impl Recorder {
                 notice_code,
                 notice_message,
             } => {
-                let market_id = request_id.and_then(|id| self.pending_subscribes.remove(&id));
+                let pending = request_id.and_then(|id| self.pending_requests.remove(&id));
                 if let Some(code) = notice_code {
                     eprintln!(
                         "Predict websocket notice ({code}): {}",
@@ -319,9 +449,9 @@ impl Recorder {
                 }
                 if !success {
                     bail!(
-                        "Predict websocket request {:?} (market {:?}) failed: {}",
+                        "Predict websocket request {:?} ({:?}) failed: {}",
                         request_id,
-                        market_id,
+                        pending.map(|p| (p.kind, p.market_id)),
                         error.as_deref().unwrap_or("success=false")
                     );
                 }
@@ -341,10 +471,13 @@ impl Recorder {
         if let Some(last_ts_ms) = market.last_update_timestamp_ms
             && msg.update_timestamp_ms < last_ts_ms
         {
+            eprintln!(
+                "Predict market {} ({}) dropped stale orderbook frame: updateTimestampMs {} < last {}",
+                msg.market_id, market.config.instrument, msg.update_timestamp_ms, last_ts_ms
+            );
             return;
         }
         market.last_update_timestamp_ms = Some(msg.update_timestamp_ms);
-        market.last_book_received_ns = Some(received_timestamp_ns);
 
         if !market.synced {
             market.book.reset(&msg.bids, &msg.asks);
@@ -352,10 +485,11 @@ impl Recorder {
             // an empty snapshot as invalid/unseeded, and with
             // feed_waits_for_a_snapshot=true subsequent L2Updates would not
             // seed the book until the next minute image.
-            if msg.bids.is_empty() && msg.asks.is_empty() {
+            if market.book.is_empty() {
                 return;
             }
             market.synced = true;
+            market.last_book_received_ns = Some(received_timestamp_ns);
             market.next_image_ns = Some(next_image_ns(received_timestamp_ns));
             let (bids, asks) = market.book.image();
             market.append_event(
@@ -369,8 +503,7 @@ impl Recorder {
         }
 
         let changes = market.book.diff_and_reset(&msg.bids, &msg.asks);
-        let emptied = msg.bids.is_empty() && msg.asks.is_empty();
-        if emptied {
+        if market.book.is_empty() {
             // Avoid emitting an empty minute Snapshot (which unseeds Feed) and
             // emit a fresh Snapshot immediately when liquidity returns.
             market.synced = false;
@@ -379,6 +512,7 @@ impl Recorder {
         if changes.is_empty() {
             return;
         }
+        market.last_book_received_ns = Some(received_timestamp_ns);
         market.append_event(
             msg.timestamp_ns,
             received_timestamp_ns,
@@ -449,6 +583,7 @@ impl Recorder {
 
 struct MarketRuntime {
     config: MarketConfig,
+    market_id_i64: i64,
     book: LocalBook,
     synced: bool,
     last_update_timestamp_ms: Option<i64>,
@@ -470,6 +605,9 @@ impl MarketRuntime {
         publisher: BestEffortNatsPublisher,
         publisher_session_id: &str,
     ) -> Result<Self> {
+        let market_id_i64 = i64::try_from(config.market_id).with_context(|| {
+            format!("Predict market_id {} exceeds i64::MAX", config.market_id)
+        })?;
         let live = LiveBatcher::new(
             publisher,
             LiveEnvelopeHeader::for_market(
@@ -507,6 +645,7 @@ impl MarketRuntime {
         )?;
         Ok(Self {
             config,
+            market_id_i64,
             book: LocalBook::default(),
             synced: false,
             last_update_timestamp_ms: None,
@@ -568,7 +707,7 @@ impl MarketRuntime {
         let sequence_number =
             self.live
                 .add(live_timestamp_ns, live_received_timestamp_ns, None, updates);
-        let market_id = self.config.market_id as i64;
+        let market_id = self.market_id_i64;
         let token_id = self.config.token_id.clone();
         let symbol = self.config.instrument_symbol.clone();
         let (los_id, los_price, los_side, los_outcome, los_kind) = match last_order_settled {

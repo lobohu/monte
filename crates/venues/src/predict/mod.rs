@@ -21,17 +21,21 @@
 //! - `<OUTCOME>` is the primary outcome (`indexSet == 1`, e.g. `"Up"` or
 //!   `"Yes"`) sanitized the same way and truncated to at most 12 characters;
 //! - `<HASH8>` is the first 8 uppercase hex characters of `SHA-256(token_id)`
-//!   where `token_id` is the primary outcome's `positionId` (falling back to `onChainId`).
+//!   where `token_id` is the primary outcome's required `positionId`.
 //!
 //! The uppercase hex hash suffix guarantees collision-freedom across truncated
 //! slugs and guarantees no Predict symbol ends in `'P'` (so `is_perp_symbol` is
 //! always `false`). Every Predict.fun order book sizes directly in outcome
 //! shares (base units), so `PREDICT` is in `BASE_UNIT_VENUES`.
 
+#[cfg(test)]
+mod tests;
+
 use crate::market_rest::{DistinctNames, decimal_step};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 /// The instrument ID prefix.
 pub const VENUE: &str = "PREDICT";
@@ -49,6 +53,20 @@ const TOKEN_HASH_HEX_LEN: usize = 8;
 const MAX_TOKEN_ID_LEN: usize = 80;
 /// Maximum supported price decimal precision on Predict.fun.
 const MAX_DECIMAL_PRECISION: u32 = 6;
+/// Maximum allowed raw `categorySlug` length.
+const MAX_CATEGORY_SLUG_LEN: usize = 256;
+/// Maximum error response body bytes echoed into REST error strings.
+const MAX_ERROR_BODY_BYTES: usize = 512;
+
+/// Build a Predict.fun REST HTTP client with automatic redirects disabled so
+/// `x-api-key` is never forwarded cross-origin on 3xx responses.
+pub fn rest_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|err| format!("failed to build Predict REST client: {err}"))
+}
 
 /// Category smart-contract protocol reported by `GET /v1/categories/{slug}`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,7 +116,7 @@ pub struct MarketDefinition {
     pub instrument: String,
     /// Predict.fun native numeric market ID.
     pub market_id: u64,
-    /// Primary outcome (`indexSet == 1`) ERC-1155 token ID (`positionId`, falling back to `onChainId`).
+    /// Primary outcome (`indexSet == 1`) ERC-1155 token ID (`positionId`).
     pub token_id: String,
     /// On-chain CTF condition ID (`0x...`).
     pub condition_id: String,
@@ -239,10 +257,10 @@ pub struct ApiMarket {
     pub fee_rate_bps: u32,
     #[serde(default, deserialize_with = "deserialize_null_as_default")]
     pub maker_fee_bps: u32,
-    #[serde(default, deserialize_with = "deserialize_null_as_default")]
-    pub is_neg_risk: bool,
-    #[serde(default, deserialize_with = "deserialize_null_as_default")]
-    pub is_yield_bearing: bool,
+    #[serde(default)]
+    pub is_neg_risk: Option<bool>,
+    #[serde(default)]
+    pub is_yield_bearing: Option<bool>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -268,13 +286,27 @@ pub struct ApiCategory {
     pub is_yield_bearing: Option<bool>,
 }
 
-fn is_valid_category_slug(slug: &str) -> bool {
+/// Strict allowlist for `categorySlug` interpolated into `/v1/categories/{slug}`.
+pub(crate) fn is_valid_category_slug(slug: &str) -> bool {
     !slug.is_empty()
-        && slug != "."
-        && slug != ".."
-        && !slug
+        && slug.len() <= MAX_CATEGORY_SLUG_LEN
+        && slug
             .bytes()
-            .any(|b| b == b'/' || b == b'\\' || b == b'?' || b == b'#' || b.is_ascii_whitespace())
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validate a Predict market ID fits Avro `long` (`1..=i64::MAX`).
+pub fn validate_market_id(market_id: u64) -> Result<(), String> {
+    if market_id == 0 {
+        return Err("Predict market_id must be a positive integer".to_string());
+    }
+    if market_id > i64::MAX as u64 {
+        return Err(format!(
+            "Predict market_id {market_id} exceeds i64::MAX ({})",
+            i64::MAX
+        ));
+    }
+    Ok(())
 }
 
 fn validate_protocol(category: &ApiCategory, market_id: u64) -> Result<PredictProtocol, String> {
@@ -299,6 +331,33 @@ fn validate_protocol(category: &ApiCategory, market_id: u64) -> Result<PredictPr
     }
 }
 
+fn resolve_consistent_flag(
+    field: &str,
+    market_id: u64,
+    category_slug: &str,
+    category_val: Option<bool>,
+    market_val: Option<bool>,
+) -> Result<bool, String> {
+    match (category_val, market_val) {
+        (Some(c), Some(m)) if c != m => Err(format!(
+            "Predict market {market_id} ({category_slug}) has conflicting {field}: category={c} vs market={m}"
+        )),
+        (Some(v), _) | (None, Some(v)) => Ok(v),
+        (None, None) => Ok(false),
+    }
+}
+
+fn truncate_error_body(body: &str) -> String {
+    if body.len() <= MAX_ERROR_BODY_BYTES {
+        return body.to_string();
+    }
+    let mut end = MAX_ERROR_BODY_BYTES;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... (truncated)", &body[..end])
+}
+
 /// Resolve Predict.fun market definitions from pre-fetched market and category
 /// responses. Pure function shared between live startup and unit tests.
 pub fn resolve_markets(
@@ -310,11 +369,12 @@ pub fn resolve_markets(
     let mut definitions = Vec::with_capacity(requested.len());
 
     for entry in requested {
-        if entry.market_id == 0 {
-            return Err("Predict market_id must be a positive integer".to_string());
-        }
+        validate_market_id(entry.market_id)?;
         let market = markets_by_id.get(&entry.market_id).ok_or_else(|| {
-            format!("Predict REST API has no market metadata for market_id {}", entry.market_id)
+            format!(
+                "Predict REST API has no market metadata for market_id {}",
+                entry.market_id
+            )
         })?;
         if market.id != entry.market_id {
             return Err(format!(
@@ -329,7 +389,10 @@ pub fn resolve_markets(
                 entry.market_id, market.category_slug
             ));
         }
-        if market.resolved_at.is_some()
+        if market
+            .resolved_at
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
             || market
                 .status
                 .as_deref()
@@ -371,32 +434,29 @@ pub fn resolve_markets(
         // Strictly enforce PREDICT protocol; explicitly reject LEGACY.
         let protocol = validate_protocol(category, entry.market_id)?;
 
-        let primary = market
-            .outcomes
-            .iter()
-            .find(|outcome| outcome.index_set == 1)
-            .ok_or_else(|| {
-                format!(
-                    "Predict market {} ({category_slug}) has no primary outcome (indexSet == 1)",
-                    entry.market_id
-                )
-            })?;
-        // Prefer PREDICT-protocol `positionId` when present, falling back to `onChainId`.
+        let mut primary_iter = market.outcomes.iter().filter(|outcome| outcome.index_set == 1);
+        let primary = primary_iter.next().ok_or_else(|| {
+            format!(
+                "Predict market {} ({category_slug}) has no primary outcome (indexSet == 1)",
+                entry.market_id
+            )
+        })?;
+        if primary_iter.next().is_some() {
+            return Err(format!(
+                "Predict market {} ({category_slug}) has duplicate primary outcomes (indexSet == 1)",
+                entry.market_id
+            ));
+        }
+        // PREDICT protocol markets always populate `positionId`; do not silently
+        // fall back to `onChainId`.
         let token_id = primary
             .position_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                primary
-                    .on_chain_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
             .ok_or_else(|| {
                 format!(
-                    "Predict market {} ({category_slug}) primary outcome {:?} is missing positionId/onChainId",
+                    "Predict market {} ({category_slug}) primary outcome {:?} is missing required positionId",
                     entry.market_id, primary.name
                 )
             })?;
@@ -407,6 +467,20 @@ pub fn resolve_markets(
                 entry.market_id
             ));
         }
+        let neg_risk = resolve_consistent_flag(
+            "isNegRisk",
+            entry.market_id,
+            category_slug,
+            category.is_neg_risk,
+            market.is_neg_risk,
+        )?;
+        let yield_bearing = resolve_consistent_flag(
+            "isYieldBearing",
+            entry.market_id,
+            category_slug,
+            category.is_yield_bearing,
+            market.is_yield_bearing,
+        )?;
         let tick_size = decimal_step("Predict", market.decimal_precision)?;
         let instrument = instrument_id(category_slug, &primary.name, token_id)?;
         names.insert(&instrument, entry.market_id.to_string())?;
@@ -426,8 +500,8 @@ pub fn resolve_markets(
             tick_size,
             fee_rate_bps: market.fee_rate_bps,
             maker_fee_bps: market.maker_fee_bps,
-            neg_risk: category.is_neg_risk.unwrap_or(market.is_neg_risk),
-            yield_bearing: category.is_yield_bearing.unwrap_or(market.is_yield_bearing),
+            neg_risk,
+            yield_bearing,
         });
     }
 
@@ -455,7 +529,8 @@ async fn get_predict_json<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|error| format!("Predict request {url} failed: {error}"))?;
     if !status.is_success() {
-        return Err(format!("Predict request {url} failed: {status}: {body}"));
+        let preview = truncate_error_body(&body);
+        return Err(format!("Predict request {url} failed: {status}: {preview}"));
     }
     let envelope: ApiEnvelope<T> = serde_json::from_str(&body)
         .map_err(|error| format!("bad Predict response from {url}: {error}"))?;
@@ -483,9 +558,7 @@ pub async fn fetch_definitions(
         return Ok(Vec::new());
     }
     for entry in requested {
-        if entry.market_id == 0 {
-            return Err("Predict market_id must be a positive integer".to_string());
-        }
+        validate_market_id(entry.market_id)?;
     }
     let base = rest_url.trim_end_matches('/');
     let mut markets_by_id = BTreeMap::new();
@@ -516,291 +589,4 @@ pub async fn fetch_definitions(
     }
 
     resolve_markets(requested, &markets_by_id, &categories_by_slug)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    const SAMPLE_TOKEN_UP: &str =
-        "1812439457323149536895055853825982279216706053729150459362176992161558429696";
-    const SAMPLE_TOKEN_DOWN: &str =
-        "1812439457323149536895055853825982279216706053729150459362176992161558429697";
-    const SAMPLE_CONDITION: &str =
-        "0x000401cdebd4199fa15647eb4cd6bf650bba0116c3d3a9000000000000000000";
-
-    const SAMPLE_MARKET_JSON: &str = r#"{
-        "id": 5418966,
-        "categorySlug": "eth-updown-1h-1797692400",
-        "conditionId": "0x000401cdebd4199fa15647eb4cd6bf650bba0116c3d3a9000000000000000000",
-        "decimalPrecision": 2,
-        "feeRateBps": 200,
-        "makerFeeBps": 0,
-        "isNegRisk": false,
-        "isYieldBearing": false,
-        "status": "REGISTERED",
-        "tradingStatus": "OPEN",
-        "resolvedAt": null,
-        "outcomes": [
-            {
-                "indexSet": 1,
-                "name": "Up",
-                "onChainId": "1812439457323149536895055853825982279216706053729150459362176992161558429696",
-                "positionId": "1812439457323149536895055853825982279216706053729150459362176992161558429696"
-            },
-            {
-                "indexSet": 2,
-                "name": "Down",
-                "onChainId": "1812439457323149536895055853825982279216706053729150459362176992161558429697",
-                "positionId": "1812439457323149536895055853825982279216706053729150459362176992161558429697"
-            }
-        ]
-    }"#;
-
-    const SAMPLE_PREDICT_CATEGORY_JSON: &str = r#"{
-        "slug": "eth-updown-1h-1797692400",
-        "protocol": "PREDICT",
-        "isNegRisk": false,
-        "isYieldBearing": false
-    }"#;
-
-    const SAMPLE_LEGACY_CATEGORY_JSON: &str = r#"{
-        "slug": "eth-updown-1h-1797692400",
-        "protocol": "LEGACY",
-        "isNegRisk": false,
-        "isYieldBearing": false
-    }"#;
-
-    #[test]
-    fn instrument_id_pins_naming_rule_and_never_ends_in_p() {
-        let id = instrument_id("eth-updown-1h-1797692400", "Up", SAMPLE_TOKEN_UP).unwrap();
-        let hash = token_id_hash8(SAMPLE_TOKEN_UP);
-        assert_eq!(hash.len(), 8);
-        assert!(hash.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase()));
-        assert_eq!(id, format!("PREDICT.ETH-UPDOWN-1H-1797692400_UP_{hash}"));
-        assert!(!monte_core::is_perp_instrument(&id));
-        assert!(!monte_core::is_perp_symbol(id.strip_prefix("PREDICT.").unwrap()));
-
-        // Long slug truncates cleanly to <= 32 chars and collapses separators.
-        let long = instrument_id(
-            "---will-btc-reach-250k-before-end-of-december-2026---",
-            "Yes / Win",
-            SAMPLE_TOKEN_DOWN,
-        )
-        .unwrap();
-        let symbol = long.strip_prefix("PREDICT.").unwrap();
-        let parts: Vec<&str> = symbol.split('_').collect();
-        assert_eq!(parts.len(), 3);
-        assert!(parts[0].len() <= SLUG_MAX_LEN);
-        assert!(parts[1].len() <= OUTCOME_MAX_LEN);
-        assert_eq!(parts[2].len(), 8);
-        assert!(!parts[0].starts_with('-'));
-        assert!(!parts[0].ends_with('-'));
-    }
-
-    #[test]
-    fn resolves_predict_protocol_market_definition() {
-        let market: ApiMarket = serde_json::from_str(SAMPLE_MARKET_JSON).unwrap();
-        let category: ApiCategory = serde_json::from_str(SAMPLE_PREDICT_CATEGORY_JSON).unwrap();
-        let defs = resolve_markets(
-            &[MarketId { market_id: 5418966 }],
-            &BTreeMap::from([(5418966, market)]),
-            &BTreeMap::from([("eth-updown-1h-1797692400".to_string(), category)]),
-        )
-        .unwrap();
-        assert_eq!(defs.len(), 1);
-        let def = &defs[0];
-        assert_eq!(def.schema_version, DEFINITION_SCHEMA_VERSION);
-        assert_eq!(def.market_id, 5418966);
-        assert_eq!(def.token_id, SAMPLE_TOKEN_UP);
-        assert_eq!(def.condition_id, SAMPLE_CONDITION);
-        assert_eq!(def.category_slug, "eth-updown-1h-1797692400");
-        assert_eq!(def.protocol, "PREDICT");
-        assert_eq!(def.kind, "prediction");
-        assert_eq!(def.outcome, "Up");
-        assert_eq!(def.quote, "USDT");
-        assert_eq!(def.decimal_precision, 2);
-        assert_eq!(def.tick_size, "0.01");
-        assert_eq!(def.fee_rate_bps, 200);
-        assert_eq!(def.maker_fee_bps, 0);
-        assert!(!def.neg_risk);
-        assert!(!def.yield_bearing);
-        assert!(def.instrument.starts_with("PREDICT.ETH-UPDOWN-1H-1797692400_UP_"));
-    }
-
-    #[test]
-    fn rejects_legacy_missing_and_unknown_protocols() {
-        let market: ApiMarket = serde_json::from_str(SAMPLE_MARKET_JSON).unwrap();
-        let markets = BTreeMap::from([(5418966, market)]);
-
-        // LEGACY must fail explicitly.
-        let legacy: ApiCategory = serde_json::from_str(SAMPLE_LEGACY_CATEGORY_JSON).unwrap();
-        let err = resolve_markets(
-            &[MarketId { market_id: 5418966 }],
-            &markets,
-            &BTreeMap::from([("eth-updown-1h-1797692400".to_string(), legacy)]),
-        )
-        .unwrap_err();
-        assert!(err.contains("LEGACY"), "expected LEGACY in error: {err}");
-        assert!(err.contains("PREDICT"), "expected PREDICT in error: {err}");
-
-        // Missing protocol field must fail explicitly.
-        let missing = ApiCategory {
-            slug: "eth-updown-1h-1797692400".to_string(),
-            protocol: None,
-            is_neg_risk: Some(false),
-            is_yield_bearing: Some(false),
-        };
-        let err = resolve_markets(
-            &[MarketId { market_id: 5418966 }],
-            &markets,
-            &BTreeMap::from([("eth-updown-1h-1797692400".to_string(), missing)]),
-        )
-        .unwrap_err();
-        assert!(err.contains("missing required protocol"), "{err}");
-
-        // Unknown protocol must fail explicitly.
-        let unknown = ApiCategory {
-            slug: "eth-updown-1h-1797692400".to_string(),
-            protocol: Some("V3_EXPERIMENTAL".to_string()),
-            is_neg_risk: Some(false),
-            is_yield_bearing: Some(false),
-        };
-        let err = resolve_markets(
-            &[MarketId { market_id: 5418966 }],
-            &markets,
-            &BTreeMap::from([("eth-updown-1h-1797692400".to_string(), unknown)]),
-        )
-        .unwrap_err();
-        assert!(err.contains("V3_EXPERIMENTAL"), "{err}");
-    }
-
-    #[test]
-    fn rejects_invalid_markets_and_duplicates() {
-        let base_market: ApiMarket = serde_json::from_str(SAMPLE_MARKET_JSON).unwrap();
-        let category: ApiCategory = serde_json::from_str(SAMPLE_PREDICT_CATEGORY_JSON).unwrap();
-        let cats = BTreeMap::from([("eth-updown-1h-1797692400".to_string(), category)]);
-
-        // Zero market_id.
-        let err = resolve_markets(&[MarketId { market_id: 0 }], &BTreeMap::new(), &cats)
-            .unwrap_err();
-        assert!(err.contains("positive integer"), "{err}");
-
-        // Resolved market.
-        let mut resolved = base_market.clone();
-        resolved.resolved_at = Some("2026-12-19T16:00:00Z".to_string());
-        let err = resolve_markets(
-            &[MarketId { market_id: 5418966 }],
-            &BTreeMap::from([(5418966, resolved)]),
-            &cats,
-        )
-        .unwrap_err();
-        assert!(err.contains("resolved"), "{err}");
-
-        // Closed tradingStatus.
-        let mut closed = base_market.clone();
-        closed.trading_status = Some("CLOSED".to_string());
-        let err = resolve_markets(
-            &[MarketId { market_id: 5418966 }],
-            &BTreeMap::from([(5418966, closed)]),
-            &cats,
-        )
-        .unwrap_err();
-        assert!(err.contains("closed"), "{err}");
-
-        // Duplicate market_id.
-        let err = resolve_markets(
-            &[
-                MarketId { market_id: 5418966 },
-                MarketId { market_id: 5418966 },
-            ],
-            &BTreeMap::from([(5418966, base_market)]),
-            &cats,
-        )
-        .unwrap_err();
-        assert!(err.contains("would both be"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn fetch_definitions_queries_market_and_category_with_api_key() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                assert!(
-                    req.to_ascii_lowercase().contains("x-api-key: test-secret-key"),
-                    "missing x-api-key header in:\n{req}"
-                );
-                let body = if req.starts_with("GET /v1/markets/5418966 ") {
-                    format!(r#"{{"success":true,"data":{SAMPLE_MARKET_JSON}}}"#)
-                } else if req.starts_with("GET /v1/categories/eth-updown-1h-1797692400 ") {
-                    format!(r#"{{"success":true,"data":{SAMPLE_PREDICT_CATEGORY_JSON}}}"#)
-                } else {
-                    panic!("unexpected request:\n{req}");
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                sock.write_all(resp.as_bytes()).await.unwrap();
-            }
-        });
-
-        let client = reqwest::Client::new();
-        let defs = fetch_definitions(
-            &client,
-            &format!("http://{addr}"),
-            Some("test-secret-key"),
-            &[MarketId { market_id: 5418966 }],
-        )
-        .await
-        .unwrap();
-        assert_eq!(defs.len(), 1);
-        assert_eq!(defs[0].protocol, "PREDICT");
-        assert_eq!(defs[0].market_id, 5418966);
-        server.await.unwrap();
-    }
-
-    #[test]
-    fn handles_nullable_rest_fields_and_prefers_position_id() {
-        let json = r#"{
-            "id": 5418966,
-            "categorySlug": "eth-updown-1h-1797692400",
-            "conditionId": "0x000401cdebd4199fa15647eb4cd6bf650bba0116c3d3a9000000000000000000",
-            "decimalPrecision": 2,
-            "feeRateBps": null,
-            "makerFeeBps": null,
-            "isNegRisk": null,
-            "isYieldBearing": null,
-            "outcomes": [
-                {
-                    "indexSet": 1,
-                    "name": "Up",
-                    "onChainId": "11111111111111111111111111111111111111111111111111",
-                    "positionId": "22222222222222222222222222222222222222222222222222"
-                }
-            ]
-        }"#;
-        let market: ApiMarket = serde_json::from_str(json).unwrap();
-        let category: ApiCategory = serde_json::from_str(SAMPLE_PREDICT_CATEGORY_JSON).unwrap();
-        let defs = resolve_markets(
-            &[MarketId { market_id: 5418966 }],
-            &BTreeMap::from([(5418966, market)]),
-            &BTreeMap::from([("eth-updown-1h-1797692400".to_string(), category)]),
-        )
-        .unwrap();
-        assert_eq!(defs[0].fee_rate_bps, 0);
-        assert_eq!(defs[0].maker_fee_bps, 0);
-        assert_eq!(
-            defs[0].token_id,
-            "22222222222222222222222222222222222222222222222222"
-        );
-    }
 }

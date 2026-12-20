@@ -33,10 +33,20 @@ impl LocalBook {
     pub(crate) fn diff_and_reset(&mut self, bids: &[Level], asks: &[Level]) -> Vec<LevelChange> {
         let mut next_bids = BTreeMap::new();
         for level in bids {
+            assert!(
+                level.price.is_finite() && level.price > 0.0,
+                "LocalBook::diff_and_reset requires finite positive bid price, got {}",
+                level.price
+            );
             set_level(&mut next_bids, level.price, level.size);
         }
         let mut next_asks = BTreeMap::new();
         for level in asks {
+            assert!(
+                level.price.is_finite() && level.price > 0.0,
+                "LocalBook::diff_and_reset requires finite positive ask price, got {}",
+                level.price
+            );
             set_level(&mut next_asks, level.price, level.size);
         }
         let mut changes = Vec::new();
@@ -81,6 +91,10 @@ impl LocalBook {
         self.bids = next_bids;
         self.asks = next_asks;
         changes
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bids.is_empty() && self.asks.is_empty()
     }
 
     pub(crate) fn clear(&mut self) {
@@ -418,5 +432,123 @@ mod tests {
                 got_prev: None,
             })
         );
+    }
+
+    #[test]
+    fn diff_and_reset_handles_unchanged_resize_shifts_duplicates_and_clear() {
+        let mut book = LocalBook::default();
+        assert!(book.is_empty());
+
+        // Initial population via diff_and_reset.
+        let init = book.diff_and_reset(
+            &[level(0.48, 200.0), level(0.49, 100.0)],
+            &[level(0.50, 150.0), level(0.51, 300.0)],
+        );
+        assert_eq!(init.len(), 4);
+        assert!(!book.is_empty());
+
+        // 1. Unchanged snapshot produces empty diff.
+        let same = book.diff_and_reset(
+            &[level(0.49, 100.0), level(0.48, 200.0)],
+            &[level(0.50, 150.0), level(0.51, 300.0)],
+        );
+        assert!(same.is_empty());
+
+        // 2. Resize existing levels without removals.
+        let resized = book.diff_and_reset(
+            &[level(0.49, 125.0), level(0.48, 200.0)],
+            &[level(0.50, 150.0), level(0.51, 250.0)],
+        );
+        assert_eq!(
+            resized,
+            vec![
+                LevelChange { side: Side::Buy, price: 0.49, size: 125.0 },
+                LevelChange { side: Side::Sell, price: 0.51, size: 250.0 },
+            ]
+        );
+
+        // 3. Upward cross-tick shift: 0.50 flips from ask to bid; removal MUST precede addition.
+        let up = book.diff_and_reset(
+            &[level(0.50, 80.0), level(0.49, 125.0), level(0.48, 200.0)],
+            &[level(0.51, 250.0), level(0.52, 400.0)],
+        );
+        let first_add_idx = up.iter().position(|c| c.size > 0.0).unwrap();
+        assert!(
+            up[..first_add_idx].iter().all(|c| c.size == 0.0)
+                && up[first_add_idx..].iter().all(|c| c.size > 0.0),
+            "all removals must precede all additions: {up:?}"
+        );
+        assert_eq!(
+            up[0],
+            LevelChange { side: Side::Sell, price: 0.50, size: 0.0 }
+        );
+        assert!(up[first_add_idx..].contains(&LevelChange {
+            side: Side::Buy,
+            price: 0.50,
+            size: 80.0
+        }));
+
+        // 4. Downward cross-tick shift: 0.50 flips from bid back to ask; bid removal MUST precede ask addition.
+        let down = book.diff_and_reset(
+            &[level(0.49, 125.0), level(0.48, 200.0)],
+            &[level(0.50, 90.0), level(0.51, 250.0), level(0.52, 400.0)],
+        );
+        let first_add_idx = down.iter().position(|c| c.size > 0.0).unwrap();
+        assert!(
+            down[..first_add_idx].iter().all(|c| c.size == 0.0)
+                && down[first_add_idx..].iter().all(|c| c.size > 0.0),
+            "all removals must precede all additions: {down:?}"
+        );
+        assert_eq!(
+            down[0],
+            LevelChange { side: Side::Buy, price: 0.50, size: 0.0 }
+        );
+        assert!(down[first_add_idx..].contains(&LevelChange {
+            side: Side::Sell,
+            price: 0.50,
+            size: 90.0
+        }));
+
+        // 5. Duplicate price in same snapshot: last entry wins, including size == 0.0 removal.
+        let dup = book.diff_and_reset(
+            &[level(0.49, 125.0), level(0.48, 200.0), level(0.48, 0.0)],
+            &[level(0.50, 90.0), level(0.50, 110.0), level(0.51, 250.0), level(0.52, 400.0)],
+        );
+        assert_eq!(
+            dup,
+            vec![
+                LevelChange { side: Side::Buy, price: 0.48, size: 0.0 },
+                LevelChange { side: Side::Sell, price: 0.50, size: 110.0 },
+            ]
+        );
+        assert_eq!(book.size_at(Side::Buy, 0.48), 0.0);
+        assert_eq!(book.size_at(Side::Sell, 0.50), 110.0);
+
+        // 6. Full clear emits removals for every remaining bid and ask.
+        let cleared = book.diff_and_reset(&[], &[]);
+        assert_eq!(cleared.len(), 4);
+        assert!(cleared.iter().all(|c| c.size == 0.0));
+        assert!(book.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "finite positive bid price")]
+    fn diff_and_reset_panics_on_zero_bid_price() {
+        let mut book = LocalBook::default();
+        let _ = book.diff_and_reset(&[level(0.0, 10.0)], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "finite positive ask price")]
+    fn diff_and_reset_panics_on_negative_ask_price() {
+        let mut book = LocalBook::default();
+        let _ = book.diff_and_reset(&[], &[level(-0.5, 10.0)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "finite positive bid price")]
+    fn diff_and_reset_panics_on_nan_price() {
+        let mut book = LocalBook::default();
+        let _ = book.diff_and_reset(&[level(f64::NAN, 10.0)], &[]);
     }
 }

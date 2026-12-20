@@ -23,8 +23,8 @@ Predict.fun CLOB (`PREDICT`) public WebSocket market-data feed for binary predic
 
 ::: warning Watch out
 - **Protocol enforcement:** Predict.fun is migrating markets from `LEGACY` (CTF exchange) to `PREDICT` (Predict Protocol). Startup resolution fetches `GET /v1/categories/{slug}` for every market's `categorySlug` and strictly accepts only `protocol == "PREDICT"`, failing with an explicit error on `LEGACY` or missing/unknown protocols.
-- **Required `permessage-deflate`:** Without RFC 7692 `permessage-deflate`, Predict.fun returns a `compression_required` notice and will refuse uncompressed connections from `2027-12-14T14:00:00Z`. With context takeover enabled, repeated orderbook snapshots compress from ~1,894 B to ~62 B (~30x reduction).
-- **Single-topic `subscribe` quirk:** Sending multiple topics in one `params` array silently drops topics after `params[0]`. `predict_recorder` sends one `subscribe` request per market topic.
+- **Required `permessage-deflate`:** Without RFC 7692 `permessage-deflate`, Predict.fun returns a `compression_required` notice and will refuse uncompressed connections from `2027-12-14T14:00:00Z`. With context takeover enabled, repeated orderbook snapshots compress from ~1,852 B to ~112 B (~16.6× / 94.0% reduction; see benchmark below).
+- **Single-topic `subscribe` quirk:** Sending multiple topics in one `params` array silently drops topics after `params[0]` for both `subscribe` and `unsubscribe`. `predict_recorder` sends one `subscribe`/`unsubscribe` request per market topic.
 - **No public trade size stream:** `predictOrderbook/{marketId}` carries `lastOrderSettled` (`id`, `price`, `side`, `outcome`, `kind`) with no quantity and on-chain settlement lag. The recorder archives these metadata fields on book rows without fabricating trade prints.
 :::
 
@@ -32,7 +32,7 @@ Predict.fun CLOB (`PREDICT`) public WebSocket market-data feed for binary predic
 
 ### Instruments
 
-Each host lists native market IDs (`{"market_id": 5329869}`) in `MARKET_DATA_RECORDED_INSTRUMENTS`. At startup, `monte_venues::predict::fetch_definitions` queries `GET /v1/markets/{market_id}` and `GET /v1/categories/{categorySlug}` (sending `x-api-key` when `PREDICT_API_KEY` is set), enforces `protocol == "PREDICT"`, and names the primary outcome (`indexSet == 1`, e.g., `Up` or `Yes`) as `PREDICT.<SLUG>_<OUTCOME>_<HASH8>`, where `<HASH8>` is the first 8 uppercase hex characters of `SHA-256(token_id)` (`positionId`, falling back to `onChainId`).
+Each host lists native market IDs (`{"market_id": 5329869}`) in `MARKET_DATA_RECORDED_INSTRUMENTS`. At startup, `monte_venues::predict::fetch_definitions` queries `GET /v1/markets/{market_id}` and `GET /v1/categories/{categorySlug}` (sending `x-api-key` when `PREDICT_API_KEY` is set), enforces `protocol == "PREDICT"`, and names the primary outcome (`indexSet == 1`, e.g., `Up` or `Yes`) as `PREDICT.<SLUG>_<OUTCOME>_<HASH8>`, where `<HASH8>` is the first 8 uppercase hex characters of `SHA-256(token_id)` (required `positionId` on `PREDICT` protocol markets).
 
 ### Book
 

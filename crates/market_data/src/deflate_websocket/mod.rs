@@ -11,31 +11,43 @@
 //! stamped on the raw TCP `AsyncRead::poll_read` beneath TLS, WebSocket
 //! framing, and DEFLATE inflation) and [`ReadyFrames`] non-blocking batching.
 
-use crate::recorder_websocket::{
-    ReadStamped, ReceiveClock, WEBSOCKET_READ_BUFFER_BYTES, connect_read_stamped_tcp,
-};
-use base64::Engine as _;
+mod handshake;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use handshake::connect_deflate_websocket;
+
+use crate::recorder_websocket::ReadStamped;
 use flate2::{Decompress, FlushDecompress, Status};
 use futures_util::{Sink, Stream};
 use rand::RngCore as _;
-use rustls::pki_types::ServerName;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::{
     Bytes, Error as WsError, Message,
-    error::{ProtocolError, UrlError},
+    error::{CapacityError, ProtocolError},
     protocol::{CloseFrame, frame::coding::CloseCode},
 };
 
-const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const DEFLATE_TAIL: [u8; 4] = [0x00, 0x00, 0xff, 0xff];
+/// 64 empty non-final stored blocks (`BFINAL=0, BTYPE=00, LEN=0, NLEN=0xffff`,
+/// 320 bytes total — exceeding the 288-byte RFC 1951 dynamic Huffman header
+/// upper bound). Consumes all bytes with 0 output iff the decompressor is
+/// cleanly at a DEFLATE block boundary, without altering the LZ77 window.
+const EMPTY_STORED_BLOCK_PROBE: [u8; 320] = {
+    let mut buf = [0u8; 320];
+    let mut i = 0;
+    while i < 320 {
+        buf[i + 3] = 0xff;
+        buf[i + 4] = 0xff;
+        i += 5;
+    }
+    buf
+};
 const INFLATE_SCRATCH_BYTES: usize = 16 * 1024;
 
 /// Underlying stream beneath WebSocket framing: either plaintext TCP (for local
@@ -125,6 +137,88 @@ impl DeflateWebSocket {
         }
     }
 
+    fn inflate_chunk(
+        decompressor: &mut Decompress,
+        scratch: &mut [u8],
+        chunk: &[u8],
+        out: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> Result<(usize, bool), WsError> {
+        let mut offset = 0usize;
+        loop {
+            let before_in = decompressor.total_in();
+            let before_out = decompressor.total_out();
+            let status = decompressor
+                .decompress(&chunk[offset..], scratch, FlushDecompress::Sync)
+                .map_err(|err| {
+                    WsError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("permessage-deflate inflate error: {err}"),
+                    ))
+                })?;
+            let consumed = (decompressor.total_in() - before_in) as usize;
+            let produced = (decompressor.total_out() - before_out) as usize;
+            offset += consumed;
+
+            if produced > 0 {
+                let next_len = out.len().saturating_add(produced);
+                if next_len > max_bytes {
+                    return Err(WsError::Capacity(CapacityError::MessageTooLong {
+                        size: next_len,
+                        max_size: max_bytes,
+                    }));
+                }
+                out.extend_from_slice(&scratch[..produced]);
+            }
+
+            if status == Status::StreamEnd {
+                return Ok((offset, true));
+            }
+            if offset >= chunk.len() && produced == 0 {
+                return Ok((offset, false));
+            }
+            if consumed == 0 && produced == 0 {
+                return Err(WsError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "permessage-deflate decompressor stalled before end of frame",
+                )));
+            }
+        }
+    }
+
+    fn verify_block_boundary(
+        decompressor: &mut Decompress,
+        scratch: &mut [u8],
+    ) -> Result<(), WsError> {
+        let mut offset = 0usize;
+        while offset < EMPTY_STORED_BLOCK_PROBE.len() {
+            let before_in = decompressor.total_in();
+            let before_out = decompressor.total_out();
+            let status = decompressor
+                .decompress(
+                    &EMPTY_STORED_BLOCK_PROBE[offset..],
+                    scratch,
+                    FlushDecompress::Sync,
+                )
+                .map_err(|err| {
+                    WsError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("truncated or malformed permessage-deflate stream: {err}"),
+                    ))
+                })?;
+            let consumed = (decompressor.total_in() - before_in) as usize;
+            let produced = (decompressor.total_out() - before_out) as usize;
+            offset += consumed;
+            if produced > 0 || status == Status::StreamEnd || consumed == 0 {
+                return Err(WsError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated or malformed permessage-deflate stream at block boundary",
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn inflate_payload(
         decompressor: &mut Decompress,
         scratch: &mut [u8],
@@ -133,59 +227,54 @@ impl DeflateWebSocket {
         max_bytes: usize,
     ) -> Result<Vec<u8>, WsError> {
         debug_assert!(!scratch.is_empty());
-        let mut out = Vec::with_capacity(compressed.len().saturating_mul(4).min(max_bytes));
-        let mut stream_ended = false;
+        if compressed.is_empty() {
+            decompressor.reset(false);
+            return Err(WsError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "permessage-deflate frame has empty compressed payload",
+            )));
+        }
 
-        'chunks: for chunk in [compressed, &DEFLATE_TAIL] {
-            let mut offset = 0usize;
-            loop {
-                let before_in = decompressor.total_in();
-                let before_out = decompressor.total_out();
-                let status = decompressor
-                    .decompress(&chunk[offset..], scratch, FlushDecompress::Sync)
-                    .map_err(|err| {
-                        WsError::Io(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("permessage-deflate inflate error: {err}"),
-                        ))
-                    })?;
-                let consumed = (decompressor.total_in() - before_in) as usize;
-                let produced = (decompressor.total_out() - before_out) as usize;
-                offset += consumed;
+        let result = (|| -> Result<Vec<u8>, WsError> {
+            let mut out = Vec::with_capacity(compressed.len().saturating_mul(4).min(max_bytes));
+            let (consumed, stream_ended) =
+                Self::inflate_chunk(decompressor, scratch, compressed, &mut out, max_bytes)?;
 
-                if produced > 0 {
-                    let next_len = out.len().saturating_add(produced);
-                    if next_len > max_bytes {
-                        return Err(WsError::Capacity(
-                            tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong {
-                                size: next_len,
-                                max_size: max_bytes,
-                            },
-                        ));
-                    }
-                    out.extend_from_slice(&scratch[..produced]);
-                }
-
-                if status == Status::StreamEnd {
-                    stream_ended = true;
-                    break 'chunks;
-                }
-                if offset >= chunk.len() && produced == 0 {
-                    break;
-                }
-                if consumed == 0 && produced == 0 {
+            if stream_ended {
+                if consumed != compressed.len() {
                     return Err(WsError::Io(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "permessage-deflate decompressor stalled before end of frame",
+                        format!(
+                            "permessage-deflate trailing bytes after BFINAL stream end ({} unconsumed)",
+                            compressed.len() - consumed
+                        ),
                     )));
                 }
+                decompressor.reset(false);
+                return Ok(out);
             }
-        }
 
-        if server_no_context_takeover || stream_ended {
+            let (tail_consumed, tail_ended) =
+                Self::inflate_chunk(decompressor, scratch, &DEFLATE_TAIL, &mut out, max_bytes)?;
+            if tail_ended || tail_consumed != DEFLATE_TAIL.len() {
+                return Err(WsError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated or malformed permessage-deflate stream in sync tail",
+                )));
+            }
+
+            Self::verify_block_boundary(decompressor, scratch)?;
+
+            if server_no_context_takeover {
+                decompressor.reset(false);
+            }
+            Ok(out)
+        })();
+
+        if result.is_err() {
             decompressor.reset(false);
         }
-        Ok(out)
+        result
     }
 
     fn try_decode_message(&mut self) -> Result<Option<Message>, WsError> {
@@ -207,7 +296,7 @@ impl DeflateWebSocket {
                 return Err(WsError::Protocol(ProtocolError::NonZeroReservedBits));
             }
             if masked {
-                return Err(WsError::Protocol(ProtocolError::UnmaskedFrameFromClient));
+                return Err(WsError::Protocol(ProtocolError::MaskedFrameFromServer));
             }
 
             let (header_len, payload_len) = match len7 {
@@ -228,12 +317,10 @@ impl DeflateWebSocket {
                         avail[9],
                     ]);
                     if len > MAX_MESSAGE_BYTES as u64 {
-                        return Err(WsError::Capacity(
-                            tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong {
-                                size: len as usize,
-                                max_size: MAX_MESSAGE_BYTES,
-                            },
-                        ));
+                        return Err(WsError::Capacity(CapacityError::MessageTooLong {
+                            size: usize::try_from(len).unwrap_or(usize::MAX),
+                            max_size: MAX_MESSAGE_BYTES,
+                        }));
                     }
                     (10usize, len as usize)
                 }
@@ -241,12 +328,10 @@ impl DeflateWebSocket {
             };
 
             if payload_len > MAX_MESSAGE_BYTES {
-                return Err(WsError::Capacity(
-                    tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong {
-                        size: payload_len,
-                        max_size: MAX_MESSAGE_BYTES,
-                    },
-                ));
+                return Err(WsError::Capacity(CapacityError::MessageTooLong {
+                    size: payload_len,
+                    max_size: MAX_MESSAGE_BYTES,
+                }));
             }
 
             if avail.len() < header_len + payload_len {
@@ -258,8 +343,14 @@ impl DeflateWebSocket {
             self.read_pos = payload_end;
 
             if (opcode & 0x08) != 0 {
-                if !fin || payload_len > 125 || rsv1 {
+                if rsv1 {
+                    return Err(WsError::Protocol(ProtocolError::NonZeroReservedBits));
+                }
+                if !fin {
                     return Err(WsError::Protocol(ProtocolError::FragmentedControlFrame));
+                }
+                if payload_len > 125 {
+                    return Err(WsError::Protocol(ProtocolError::ControlFrameTooBig));
                 }
                 let payload = self.read_buf[payload_start..payload_end].to_vec();
                 self.compact_read_buf();
@@ -330,12 +421,10 @@ impl DeflateWebSocket {
                         return Err(WsError::Protocol(ProtocolError::NonZeroReservedBits));
                     }
                     if self.frag_buf.len() + payload_len > MAX_MESSAGE_BYTES {
-                        return Err(WsError::Capacity(
-                            tokio_tungstenite::tungstenite::error::CapacityError::MessageTooLong {
-                                size: self.frag_buf.len() + payload_len,
-                                max_size: MAX_MESSAGE_BYTES,
-                            },
-                        ));
+                        return Err(WsError::Capacity(CapacityError::MessageTooLong {
+                            size: self.frag_buf.len() + payload_len,
+                            max_size: MAX_MESSAGE_BYTES,
+                        }));
                     }
                     self.frag_buf
                         .extend_from_slice(&self.read_buf[payload_start..payload_end]);
@@ -387,6 +476,9 @@ impl DeflateWebSocket {
             }
         };
         let len = payload_bytes.len();
+        if (opcode & 0x08) != 0 && len > 125 {
+            return Err(WsError::Protocol(ProtocolError::ControlFrameTooBig));
+        }
         self.write_buf.push(0x80 | opcode);
         if len < 126 {
             self.write_buf.push(0x80 | (len as u8));
@@ -507,224 +599,3 @@ impl Sink<Message> for DeflateWebSocket {
         }
     }
 }
-
-fn rustls_client_config() -> Arc<rustls::ClientConfig> {
-    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
-    Arc::clone(CONFIG.get_or_init(|| {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("rustls default protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        Arc::new(config)
-    }))
-}
-
-fn expected_accept_key(client_key: &str) -> String {
-    let mut input = Vec::with_capacity(client_key.len() + WS_GUID.len());
-    input.extend_from_slice(client_key.as_bytes());
-    input.extend_from_slice(WS_GUID.as_bytes());
-    let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &input);
-    base64::engine::general_purpose::STANDARD.encode(digest.as_ref())
-}
-
-fn format_host_header(host: &str, port: u16, default_port: u16) -> String {
-    let bracketed = if host.contains(':') {
-        format!("[{host}]")
-    } else {
-        host.to_string()
-    };
-    if port == default_port {
-        bracketed
-    } else {
-        format!("{bracketed}:{port}")
-    }
-}
-
-fn parse_deflate_extension(header_value: &str) -> (bool, bool) {
-    for offer in header_value.split(',') {
-        let mut parts = offer.split(';').map(str::trim);
-        if parts
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case("permessage-deflate"))
-        {
-            let server_no_context_takeover =
-                parts.any(|p| p.eq_ignore_ascii_case("server_no_context_takeover"));
-            return (true, server_no_context_takeover);
-        }
-    }
-    (false, false)
-}
-
-/// Connect to a WebSocket endpoint requesting RFC 7692 `permessage-deflate`
-/// over [`ReadStamped<TcpStream>`] and return `(ws, receive_clock)`.
-pub(crate) async fn connect_deflate_websocket(
-    url_str: &str,
-    extra_headers: &[(&str, &str)],
-) -> Result<(DeflateWebSocket, ReceiveClock), WsError> {
-    let parsed = url::Url::parse(url_str).map_err(|_| WsError::Url(UrlError::NoHostName))?;
-    let scheme = parsed.scheme();
-    let use_tls = match scheme {
-        "wss" => true,
-        "ws" => false,
-        _ => return Err(WsError::Url(UrlError::UnsupportedUrlScheme)),
-    };
-    let host = parsed
-        .host_str()
-        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
-        .ok_or(WsError::Url(UrlError::NoHostName))?
-        .to_string();
-    let default_port = if use_tls { 443 } else { 80 };
-    let port = parsed.port().unwrap_or(default_port);
-
-    let (stamped, clock) = connect_read_stamped_tcp(&host, port).await?;
-    let mut io = if use_tls {
-        let connector = TlsConnector::from(rustls_client_config());
-        let server_name = ServerName::try_from(host.clone()).map_err(|err| {
-            WsError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid TLS host {host:?}: {err}"),
-            ))
-        })?;
-        let tls = connector.connect(server_name, stamped).await?;
-        StampedIo::Tls(Box::new(tls))
-    } else {
-        StampedIo::Plain(stamped)
-    };
-
-    let mut path_and_query = parsed.path().to_string();
-    if path_and_query.is_empty() {
-        path_and_query.push('/');
-    }
-    if let Some(query) = parsed.query() {
-        path_and_query.push('?');
-        path_and_query.push_str(query);
-    }
-    let host_header = format_host_header(&host, port, default_port);
-
-    let mut key_bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut key_bytes);
-    let ws_key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
-
-    let mut req = format!(
-        "GET {path_and_query} HTTP/1.1\r\n\
-         Host: {host_header}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: {ws_key}\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Extensions: permessage-deflate\r\n"
-    );
-    for (name, value) in extra_headers {
-        if name.is_empty()
-            || name.contains(['\r', '\n', ':'])
-            || value.contains(['\r', '\n'])
-        {
-            return Err(WsError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid WebSocket handshake header {name:?}"),
-            )));
-        }
-        req.push_str(name);
-        req.push_str(": ");
-        req.push_str(value);
-        req.push_str("\r\n");
-    }
-    req.push_str("\r\n");
-
-    io.write_all(req.as_bytes()).await?;
-    io.flush().await?;
-
-    let mut resp_buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 1024];
-    let header_end = loop {
-        if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-        if resp_buf.len() >= MAX_HANDSHAKE_BYTES {
-            return Err(WsError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "WebSocket handshake response headers exceeded limit",
-            )));
-        }
-        let n = io.read(&mut tmp).await?;
-        if n == 0 {
-            return Err(WsError::Protocol(ProtocolError::HandshakeIncomplete));
-        }
-        resp_buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let header_text = std::str::from_utf8(&resp_buf[..header_end])
-        .map_err(|_| WsError::Utf8("non-UTF-8 WebSocket handshake response".into()))?;
-    let mut lines = header_text.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or(WsError::Protocol(ProtocolError::HandshakeIncomplete))?;
-    if !(status_line == "HTTP/1.1 101"
-        || status_line.starts_with("HTTP/1.1 101 ")
-        || status_line == "HTTP/1.0 101"
-        || status_line.starts_with("HTTP/1.0 101 "))
-    {
-        return Err(WsError::Io(io::Error::other(format!(
-            "WebSocket upgrade rejected: {status_line}"
-        ))));
-    }
-
-    let expected_accept = expected_accept_key(&ws_key);
-    let mut accept_ok = false;
-    let mut deflate_enabled = false;
-    let mut server_no_context_takeover = false;
-
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("sec-websocket-accept") {
-            accept_ok = value == expected_accept;
-        } else if name.eq_ignore_ascii_case("sec-websocket-extensions") {
-            let (enabled, no_ctx) = parse_deflate_extension(value);
-            if enabled {
-                deflate_enabled = true;
-                server_no_context_takeover = no_ctx;
-            }
-        }
-    }
-
-    if !accept_ok {
-        return Err(WsError::Protocol(
-            ProtocolError::InvalidHeader(
-                tokio_tungstenite::tungstenite::http::header::SEC_WEBSOCKET_ACCEPT,
-            ),
-        ));
-    }
-
-    let trailing = resp_buf[header_end..].to_vec();
-    let ws = DeflateWebSocket {
-        io,
-        read_buf: trailing,
-        read_pos: 0,
-        read_chunk: vec![0u8; WEBSOCKET_READ_BUFFER_BYTES],
-        write_buf: Vec::with_capacity(512),
-        write_pos: 0,
-        frag_opcode: None,
-        frag_compressed: false,
-        frag_buf: Vec::new(),
-        deflate_enabled,
-        server_no_context_takeover,
-        decompressor: Decompress::new(false),
-        inflate_scratch: vec![0u8; INFLATE_SCRATCH_BYTES],
-        closed: false,
-    };
-    Ok((ws, clock))
-}
-
-#[cfg(test)]
-mod tests;
