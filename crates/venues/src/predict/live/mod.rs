@@ -26,6 +26,7 @@ use crate::resting_at_startup::{RestingAtStartup, RestingOrders, cancel_resting_
 use crate::worker::{
     COMMAND_CAPACITY, UntimedRequests, WorkerCommand, WorkerOutput, WorkerVenue, now_timestamp_ns,
 };
+use futures_util::stream::FuturesUnordered;
 use futures_util::{SinkExt, StreamExt};
 use monte_core::{InstrumentId, InternalOrderId, Timestamp};
 use monte_execution::ExecutionError;
@@ -390,9 +391,49 @@ pub(super) enum CmdRestOutcome {
     },
 }
 
+pub(super) type CmdRestFuture = Pin<Box<dyn Future<Output = CmdRestOutcome> + Send>>;
+
 pub(super) struct ActiveCmdTask {
     pub(super) in_flight_submit: Option<(InternalOrderId, String)>,
-    pub(super) fut: Pin<Box<dyn Future<Output = CmdRestOutcome> + Send>>,
+    pub(super) fut: CmdRestFuture,
+}
+
+#[derive(Default)]
+pub(super) struct InFlightCommands {
+    pub(super) futs: FuturesUnordered<CmdRestFuture>,
+    pub(super) submits: HashMap<InternalOrderId, String>,
+    pub(super) cancel_busy: bool,
+}
+
+impl InFlightCommands {
+    pub(super) fn is_empty(&self) -> bool {
+        self.futs.is_empty()
+    }
+
+    pub(super) fn submit_busy(&self) -> bool {
+        !self.submits.is_empty()
+    }
+
+    pub(super) fn push(&mut self, task: ActiveCmdTask) {
+        if let Some((id, hash)) = task.in_flight_submit {
+            self.submits.insert(id, hash);
+        } else {
+            self.cancel_busy = true;
+        }
+        self.futs.push(task.fut);
+    }
+
+    pub(super) fn on_outcome_completed(&mut self, outcome: &CmdRestOutcome) {
+        match outcome {
+            CmdRestOutcome::SubmitPreAuthFailed { internal_id, .. }
+            | CmdRestOutcome::Submit { internal_id, .. } => {
+                self.submits.remove(internal_id);
+            }
+            CmdRestOutcome::Cancel { .. } | CmdRestOutcome::CancelAll { .. } => {
+                self.cancel_busy = false;
+            }
+        }
+    }
 }
 
 pub(super) struct PredictWorker {
@@ -477,52 +518,55 @@ impl PredictWorker {
         jwt_tick.tick().await;
 
         let mut queued_cmds: VecDeque<WorkerCommand> = VecDeque::new();
-        let mut active_cmd: Option<ActiveCmdTask> = None;
+        let mut in_flight = InFlightCommands::default();
         let mut jwt_refresh_fut: Option<Pin<Box<dyn Future<Output = Result<(), String>> + Send>>> =
             None;
         let mut pending_jwt_reconnect = false;
 
         loop {
-            let poll_cmd_fut = active_cmd.is_some();
+            let poll_cmd_fut = !in_flight.is_empty();
             let poll_jwt_fut = jwt_refresh_fut.is_some();
 
             tokio::select! {
                 cmd = commands.recv() => {
                     let Some(cmd) = cmd else {
-                        self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, false);
+                        self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, false);
                         return SessionEnd::Shutdown;
                     };
                     queued_cmds.push_back(cmd);
-                    if active_cmd.is_none() && !pending_jwt_reconnect {
-                        active_cmd = self.pump_queued_commands(&mut queued_cmds, output);
+                    if !pending_jwt_reconnect {
+                        self.pump_queued_commands(&mut in_flight, &mut queued_cmds, output);
                     }
                 }
-                outcome = async { active_cmd.as_mut().unwrap().fut.as_mut().await }, if poll_cmd_fut => {
-                    active_cmd = None;
+                Some(outcome) = in_flight.futs.next(), if poll_cmd_fut => {
+                    in_flight.on_outcome_completed(&outcome);
                     if let Some(end) = self.finish_cmd_outcome(outcome, output) {
-                        self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, true);
+                        self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, true);
                         return end;
                     }
                     if self.rest.jwt_generation() != self.ws_jwt_generation {
-                        self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, true);
+                        self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, true);
                         return SessionEnd::Disconnected(
                             "REST refreshed JWT; re-subscribing private WS".to_owned(),
                         );
                     }
                     if pending_jwt_reconnect {
-                        self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, true);
-                        return SessionEnd::Disconnected(
-                            "proactive JWT renewal; re-subscribing private WS".to_owned(),
-                        );
+                        if in_flight.is_empty() {
+                            self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, true);
+                            return SessionEnd::Disconnected(
+                                "proactive JWT renewal; re-subscribing private WS".to_owned(),
+                            );
+                        }
+                    } else {
+                        self.pump_queued_commands(&mut in_flight, &mut queued_cmds, output);
                     }
-                    active_cmd = self.pump_queued_commands(&mut queued_cmds, output);
                 }
                 jwt_res = async { jwt_refresh_fut.as_mut().unwrap().as_mut().await }, if poll_jwt_fut => {
                     jwt_refresh_fut = None;
                     match jwt_res {
                         Ok(()) => {
-                            if active_cmd.is_none() {
-                                self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, true);
+                            if in_flight.is_empty() {
+                                self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, true);
                                 return SessionEnd::Disconnected(
                                     "proactive JWT renewal; re-subscribing private WS".to_owned(),
                                 );
@@ -542,12 +586,12 @@ impl PredictWorker {
                             match parse_ws_frame(&text) {
                                 Ok(PredictWsFrame::Heartbeat(ts)) => {
                                     if let Err(err) = send_typed_ws(socket, &WsHeartbeatReply::new(ts)).await {
-                                        self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, true);
+                                        self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, true);
                                         return SessionEnd::Disconnected(err);
                                     }
                                 }
                                 Ok(PredictWsFrame::SystemReconnect) => {
-                                    self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, true);
+                                    self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, true);
                                     return SessionEnd::Disconnected("server requested system.reconnect".to_owned());
                                 }
                                 Ok(PredictWsFrame::WalletEvent(ev)) => {
@@ -555,7 +599,7 @@ impl PredictWorker {
                                     match self.tracker.on_wallet_event(&ev, observed_ts) {
                                         Ok(events) => output.emit_all(events),
                                         Err(error) => {
-                                            self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, false);
+                                            self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, false);
                                             return SessionEnd::Fatal { error, connected: true };
                                         }
                                     }
@@ -564,7 +608,7 @@ impl PredictWorker {
                                 Err(err) => {
                                     self.consecutive_malformed_ws_frames += 1;
                                     if self.consecutive_malformed_ws_frames >= MAX_CONSECUTIVE_MALFORMED_WS_FRAMES {
-                                        self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, false);
+                                        self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, false);
                                         return SessionEnd::Fatal {
                                             error: ExecutionError::new(format!(
                                                 "Predict private WS received {} consecutive malformed frames (last: {err})",
@@ -573,7 +617,7 @@ impl PredictWorker {
                                             connected: true,
                                         };
                                     }
-                                    self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, true);
+                                    self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, true);
                                     return SessionEnd::Disconnected(format!(
                                         "malformed Predict private WS frame: {err}"
                                     ));
@@ -583,7 +627,7 @@ impl PredictWorker {
                         Some(Ok(Message::Ping(payload))) => {
                             last_ws_rx = Instant::now();
                             if let Err(err) = socket.send(Message::Pong(payload)).await {
-                                self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, true);
+                                self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, true);
                                 return SessionEnd::Disconnected(format!("WS pong failed: {err}"));
                             }
                         }
@@ -591,15 +635,15 @@ impl PredictWorker {
                             last_ws_rx = Instant::now();
                         }
                         Some(Ok(Message::Close(_))) => {
-                            self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, true);
+                            self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, true);
                             return SessionEnd::Disconnected("server closed Private WS".to_owned());
                         }
                         Some(Err(err)) => {
-                            self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, true);
+                            self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, true);
                             return SessionEnd::Disconnected(format!("Private WS read error: {err}"));
                         }
                         None => {
-                            self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, true);
+                            self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, true);
                             return SessionEnd::Disconnected("Private WS stream ended".to_owned());
                         }
                     }
@@ -614,7 +658,7 @@ impl PredictWorker {
                 }
                 _ = silence_tick.tick() => {
                     if last_ws_rx.elapsed() >= self.ws_silence_timeout {
-                        self.abort_session_tasks(&mut active_cmd, &mut queued_cmds, output, true);
+                        self.abort_session_tasks(&mut in_flight, &mut queued_cmds, output, true);
                         return SessionEnd::Disconnected(format!(
                             "Private WS silent for {}ms",
                             self.ws_silence_timeout.as_millis()

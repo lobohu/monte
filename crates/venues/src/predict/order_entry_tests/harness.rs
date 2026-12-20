@@ -83,6 +83,7 @@ pub(super) struct FakePredictState {
     pub ws_sub_topics: Vec<String>,
     pub ws_heartbeats_echoed: Vec<i64>,
     pub ws_sync_echoed: usize,
+    pub reject_ws_sub_once: bool,
     pub ws_saw_api_key_headers: Vec<Option<String>>,
     pub ws_outbound: Option<mpsc::UnboundedSender<WsServerCmd>>,
 }
@@ -116,6 +117,7 @@ impl Default for FakePredictState {
             ws_sub_topics: Vec::new(),
             ws_heartbeats_echoed: Vec::new(),
             ws_sync_echoed: 0,
+            reject_ws_sub_once: false,
             ws_saw_api_key_headers: Vec::new(),
             ws_outbound: None,
         }
@@ -681,8 +683,21 @@ async fn handle_ws_conn(
                         .into_iter()
                         .next()
                         .unwrap_or_default();
-                    state.lock().unwrap().ws_sub_topics.push(topic);
-                    let ack = r#"{"type":"R","requestId":1,"success":true}"#;
+                    let reject = {
+                        let mut st = state.lock().unwrap();
+                        st.ws_sub_topics.push(topic);
+                        if st.reject_ws_sub_once {
+                            st.reject_ws_sub_once = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    let ack = if reject {
+                        r#"{"type":"R","requestId":1,"success":false,"error":"unauthorized"}"#
+                    } else {
+                        r#"{"type":"R","requestId":1,"success":true}"#
+                    };
                     let frame = build_server_text_frame(&mut comp, ack.as_bytes(), true);
                     stream.write_all(&frame).await?;
                     stream.flush().await?;

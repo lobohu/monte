@@ -12,7 +12,8 @@ use super::super::units::{
     validate_expiration,
 };
 use super::{
-    ActiveCmdTask, AmbiguousSubmit, CmdRestOutcome, MAX_PREDICT_SALT, PredictWorker, VENUE_NAME,
+    ActiveCmdTask, AmbiguousSubmit, CmdRestOutcome, InFlightCommands, MAX_PREDICT_SALT,
+    PredictWorker, VENUE_NAME,
 };
 use crate::live_session::SessionEnd;
 use crate::worker::{VenueEvent, WorkerCommand, WorkerOutput, now_timestamp_ns};
@@ -25,14 +26,14 @@ use tokio::time::Instant;
 impl PredictWorker {
     pub(super) fn abort_session_tasks(
         &mut self,
-        active_cmd: &mut Option<ActiveCmdTask>,
+        in_flight: &mut InFlightCommands,
         queued_cmds: &mut VecDeque<WorkerCommand>,
         output: &WorkerOutput,
         disconnecting: bool,
     ) {
-        if let Some(task) = active_cmd.take()
-            && let Some((internal_id, order_hash)) = task.in_flight_submit
-        {
+        in_flight.futs.clear();
+        in_flight.cancel_busy = false;
+        for (internal_id, order_hash) in in_flight.submits.drain() {
             self.pending_ambiguous_submits.insert(
                 internal_id,
                 AmbiguousSubmit {
@@ -53,15 +54,61 @@ impl PredictWorker {
 
     pub(super) fn pump_queued_commands(
         &mut self,
+        in_flight: &mut InFlightCommands,
         queued_cmds: &mut VecDeque<WorkerCommand>,
         output: &WorkerOutput,
-    ) -> Option<ActiveCmdTask> {
+    ) {
+        // Two independent FIFO lanes run concurrently in `FuturesUnordered`:
+        // submits never block urgent cancels on independent resting orders (and
+        // vice versa), while same-lane commands preserve submission order.
+        let mut deferred = VecDeque::new();
         while let Some(cmd) = queued_cmds.pop_front() {
-            if let Some(task) = self.start_command(cmd, output) {
-                return Some(task);
+            match cmd {
+                WorkerCommand::Submit(_) | WorkerCommand::Replace(_) => {
+                    if in_flight.submit_busy() {
+                        deferred.push_back(cmd);
+                    } else if let Some(task) = self.start_command(cmd, output) {
+                        in_flight.push(task);
+                    }
+                }
+                WorkerCommand::Cancel(req) => {
+                    if in_flight.cancel_busy
+                        || in_flight.submits.contains_key(&req.internal_order_id)
+                    {
+                        deferred.push_back(WorkerCommand::Cancel(req));
+                    } else if let Some(task) = self.start_command(WorkerCommand::Cancel(req), output)
+                    {
+                        in_flight.push(task);
+                    }
+                }
+                WorkerCommand::CancelAll(reqs) => {
+                    if in_flight.cancel_busy {
+                        deferred.push_back(WorkerCommand::CancelAll(reqs));
+                    } else if reqs
+                        .iter()
+                        .any(|r| in_flight.submits.contains_key(&r.internal_order_id))
+                    {
+                        let (still_submitting, ready): (Vec<_>, Vec<_>) = reqs
+                            .into_iter()
+                            .partition(|r| in_flight.submits.contains_key(&r.internal_order_id));
+                        if !ready.is_empty()
+                            && let Some(task) =
+                                self.start_command(WorkerCommand::CancelAll(ready), output)
+                        {
+                            in_flight.push(task);
+                        }
+                        if !still_submitting.is_empty() {
+                            deferred.push_back(WorkerCommand::CancelAll(still_submitting));
+                        }
+                    } else if let Some(task) =
+                        self.start_command(WorkerCommand::CancelAll(reqs), output)
+                    {
+                        in_flight.push(task);
+                    }
+                }
             }
         }
-        None
+        *queued_cmds = deferred;
     }
 
     fn start_command(&mut self, cmd: WorkerCommand, output: &WorkerOutput) -> Option<ActiveCmdTask> {
@@ -281,8 +328,14 @@ impl PredictWorker {
             return None;
         };
 
-        let vid_opt = tracked_vid
-            .or_else(|| req.venue_order_id.as_ref().map(|v| v.as_str().to_owned()));
+        // Never treat an echoed order_hash (emitted as Accepted.venue_order_id when
+        // POST /v2/orders omitted orderId) as a numeric venue_order_id for `/remove`.
+        let vid_opt = tracked_vid.or_else(|| {
+            req.venue_order_id
+                .as_ref()
+                .map(|v| v.as_str().to_owned())
+                .filter(|v| !v.eq_ignore_ascii_case(&hash))
+        });
         let already_filled = self.tracker.is_confirmed_fully_filled(&internal_id);
         let rest = self.rest.clone();
         Some(ActiveCmdTask {
@@ -341,8 +394,13 @@ impl PredictWorker {
             if let Some(vid) = self.tracker.open_venue_id_for(id) {
                 venue_ids.push((id.clone(), vid));
             } else if let Some(hash) = self.tracker.open_order_hash_for(id) {
-                if let Some(vid) = req.venue_order_id.as_ref() {
-                    venue_ids.push((id.clone(), vid.as_str().to_owned()));
+                if let Some(vid) = req
+                    .venue_order_id
+                    .as_ref()
+                    .map(|v| v.as_str())
+                    .filter(|v| !v.eq_ignore_ascii_case(&hash))
+                {
+                    venue_ids.push((id.clone(), vid.to_owned()));
                 } else {
                     hashes.push((id.clone(), hash));
                 }

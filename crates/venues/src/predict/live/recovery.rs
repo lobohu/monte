@@ -11,6 +11,8 @@ use crate::worker::{WorkerCommand, WorkerOutput, now_timestamp_ns};
 use monte_core::InternalOrderId;
 use monte_execution::ExecutionError;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep};
@@ -58,26 +60,14 @@ impl PredictWorker {
             }
         }
 
-        // Refresh JWT if expired or due for renewal before opening fresh WS.
-        let jwt = if self.rest.needs_jwt_renewal().await {
-            self.rest
-                .authenticate()
-                .await
-                .map_err(|e| ExecutionError::new(format!("Predict reconnect auth failed: {e}")))?
-        } else {
-            match self.rest.current_jwt().await {
-                Some(tok) => tok,
-                None => self.rest.authenticate().await.map_err(|e| {
-                    ExecutionError::new(format!("Predict reconnect auth failed: {e}"))
-                })?,
-            }
-        };
-        let ws_jwt_gen = self.rest.jwt_generation();
-
+        // Resolve/refresh JWT inside the reconnect retry loop so if a token is
+        // revoked between settlement and WS subscribe, subsequent retries mint a
+        // fresh JWT instead of re-sending the stale token until deadline expiry.
         let reconnect_deadline = Instant::now() + self.limits.reconnect;
         let ws_url = self.ws_url.clone();
-        let api_key = self.rest.api_key_header();
-        let jwt_ref = jwt.as_str();
+        let rest = self.rest.clone();
+        let attempt_counter = Arc::new(AtomicUsize::new(0));
+        let ws_jwt_gen = Arc::new(AtomicU64::new(rest.jwt_generation()));
 
         let socket = match retry_until_or_shutdown(
             reconnect_deadline,
@@ -85,7 +75,35 @@ impl PredictWorker {
             commands,
             output,
             VENUE_NAME,
-            || connect_and_subscribe_private_ws(&ws_url, api_key, jwt_ref),
+            || {
+                let ws_url = ws_url.clone();
+                let rest = rest.clone();
+                let attempt_counter = Arc::clone(&attempt_counter);
+                let ws_jwt_gen = Arc::clone(&ws_jwt_gen);
+                async move {
+                    let attempt = attempt_counter.fetch_add(1, Ordering::Relaxed);
+                    let jwt = if attempt > 0 || rest.needs_jwt_renewal().await {
+                        rest.authenticate()
+                            .await
+                            .map_err(|e| format!("Predict reconnect auth failed: {e}"))?
+                    } else {
+                        match rest.current_jwt().await {
+                            Some(tok) => tok,
+                            None => rest
+                                .authenticate()
+                                .await
+                                .map_err(|e| format!("Predict reconnect auth failed: {e}"))?,
+                        }
+                    };
+                    ws_jwt_gen.store(rest.jwt_generation(), Ordering::Release);
+                    connect_and_subscribe_private_ws(
+                        &ws_url,
+                        rest.api_key_header(),
+                        jwt.as_str(),
+                    )
+                    .await
+                }
+            },
         )
         .await
         {
@@ -94,7 +112,7 @@ impl PredictWorker {
             Some(Err(err)) => return Err(ExecutionError::new(err)),
         };
 
-        self.ws_jwt_generation = ws_jwt_gen;
+        self.ws_jwt_generation = ws_jwt_gen.load(Ordering::Acquire);
 
         if drain_commands_during_recovery(commands, output, VENUE_NAME) {
             return Ok(None);
@@ -122,13 +140,36 @@ impl PredictWorker {
             .map(|a| a.order_hash.clone())
             .collect();
         if !amb_hashes.is_empty() {
-            if let Err(err) = self.rest.remove_orders_by_hash(&amb_hashes).await {
-                return Ok(Some(format!(
-                    "Predict reconnect remove-by-hash for ambiguous submit failed: {err}"
-                )));
-            }
-            for amb in self.pending_ambiguous_submits.values_mut() {
-                amb.remove_by_hash_sent = true;
+            match self.rest.remove_orders_by_hash(&amb_hashes).await {
+                Ok(resp) => {
+                    let mut still_locked = false;
+                    for amb in self.pending_ambiguous_submits.values_mut() {
+                        if amb.remove_by_hash_sent {
+                            continue;
+                        }
+                        let locked = resp
+                            .rejected
+                            .iter()
+                            .chain(resp.pending.iter())
+                            .any(|h| h.eq_ignore_ascii_case(&amb.order_hash));
+                        if locked {
+                            still_locked = true;
+                        } else {
+                            amb.remove_by_hash_sent = true;
+                        }
+                    }
+                    if still_locked {
+                        return Ok(Some(
+                            "Predict reconnect remove-by-hash for ambiguous submit still locked/pending"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                Err(err) => {
+                    return Ok(Some(format!(
+                        "Predict reconnect remove-by-hash for ambiguous submit failed: {err}"
+                    )));
+                }
             }
         }
 
@@ -158,7 +199,7 @@ impl PredictWorker {
 
         // 2. Reconcile MATCH_SUCCESS fills since the session watermark, stopping
         //    pagination early upon crossing cutoff or hitting seeded history.
-        let activity = match self
+        let mut activity = match self
             .rest
             .get_match_activity_since(
                 Some(market_id),
@@ -174,6 +215,17 @@ impl PredictWorker {
                 )));
             }
         };
+        // Predict returns activity newest-first; reconcile oldest-first so
+        // multi-fill orders emit Accepted/Filled in ascending venue-ts order.
+        if activity.len() >= 2
+            && let (Some(first_ts), Some(last_ts)) = (
+                activity.first().and_then(|a| a.event_ts_ns()),
+                activity.last().and_then(|a| a.event_ts_ns()),
+            )
+            && first_ts > last_ts
+        {
+            activity.reverse();
+        }
         let observed_ts = now_timestamp_ns();
         for act in &activity {
             let events = self.tracker.reconcile_activity(act, observed_ts)?;

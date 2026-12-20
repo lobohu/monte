@@ -255,6 +255,12 @@ async fn http_200_envelope_success_false_errors_across_all_endpoints() {
         if method == "GET" && path == "/v2/orders/0xnull" {
             return (200, r#"{"success":true,"data":null}"#.to_owned(), vec![]);
         }
+        if method == "POST" && path == "/v2/orders" && mode == 3 {
+            return (200, r#"{"success":true,"data":null}"#.to_owned(), vec![]);
+        }
+        if method == "POST" && path == "/v2/orders" && mode == 4 {
+            return (200, "{}".to_owned(), vec![]);
+        }
         (
             200,
             r#"{"success":false,"error":"create_order_min_order_value_not_met","message":"rejected"}"#
@@ -278,6 +284,15 @@ async fn http_200_envelope_success_false_errors_across_all_endpoints() {
     let body = sample_create_order_body(&client);
     let create_err = client.create_order(&body).await.unwrap_err();
     assert!(create_err.is_definitive_submit_reject());
+
+    // POST /v2/orders HTTP 200 {"success":true,"data":null} or {} -> Err (never silently Accepted).
+    *auth_fail_mode.lock().unwrap() = 3;
+    let null_err = client.create_order(&body).await.unwrap_err();
+    assert!(!null_err.is_definitive_submit_reject());
+    *auth_fail_mode.lock().unwrap() = 4;
+    let empty_err = client.create_order(&body).await.unwrap_err();
+    assert!(!empty_err.is_definitive_submit_reject());
+    *auth_fail_mode.lock().unwrap() = 0;
 
     // POST /v2/orders/remove & /remove-by-hash HTTP 200 success:false -> Err.
     assert!(client.remove_orders_by_id(&["1".to_owned()]).await.is_err());
@@ -354,6 +369,56 @@ async fn consecutive_401_does_not_retry_storm_and_3xx_does_not_leak_secrets() {
     let redir_err = client.get_order_by_hash("0xredir").await.unwrap_err();
     assert_eq!(redir_err.status, Some(302));
     assert_eq!(*trap_hits.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn concurrent_401_shares_single_reauth_under_auth_lock() {
+    let auth_calls = Arc::new(StdMutex::new(0usize));
+    let auth_cl = Arc::clone(&auth_calls);
+    let url = spawn_scripted_http(move |_method, path, head| {
+        if path == "/v1/auth/message" {
+            return (
+                200,
+                r#"{"success":true,"data":{"message":"nonce"}}"#.to_owned(),
+                vec![],
+            );
+        }
+        if path == "/v1/auth" {
+            let mut n = auth_cl.lock().unwrap();
+            *n += 1;
+            let jwt_gen = *n;
+            return (
+                200,
+                format!(r#"{{"success":true,"data":{{"token":"jwt-{jwt_gen}"}}}}"#),
+                vec![],
+            );
+        }
+        // Reject jwt-1 with 401, accept jwt-2.
+        if head.to_ascii_lowercase().contains("authorization: bearer jwt-2") {
+            return (200, r#"{"success":true,"data":[]}"#.to_owned(), vec![]);
+        }
+        (
+            401,
+            r#"{"success":false,"error":"unauthorized","message":"expired"}"#.to_owned(),
+            vec![],
+        )
+    })
+    .await;
+
+    let client = make_rest_client(url);
+    client.authenticate().await.unwrap();
+    assert_eq!(client.jwt_generation(), 1);
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        client.get_open_orders(Some(1)),
+        client.get_open_orders(Some(1)),
+        client.get_open_orders(Some(1)),
+        client.get_open_orders(Some(1)),
+    );
+    assert!(r1.is_ok() && r2.is_ok() && r3.is_ok() && r4.is_ok());
+    assert_eq!(client.jwt_generation(), 2);
+    // 1 initial auth + exactly 1 shared refresh across all 4 concurrent 401 callers.
+    assert_eq!(*auth_calls.lock().unwrap(), 2);
 }
 
 #[tokio::test]

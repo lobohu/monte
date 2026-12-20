@@ -364,8 +364,11 @@ impl PredictRestClient {
 
         let stored = PredictJwt::new(token_str, self.jwt_ttl, self.jwt_renew_after);
         let token_copy = stored.token();
-        *self.jwt.write().await = Some(stored);
-        self.jwt_generation.fetch_add(1, Ordering::Release);
+        {
+            let mut guard = self.jwt.write().await;
+            *guard = Some(stored);
+            self.jwt_generation.fetch_add(1, Ordering::Release);
+        }
         Ok(token_copy)
     }
 
@@ -547,6 +550,21 @@ impl PredictRestClient {
                 send_done_ns: Some(ok.send_done_ns),
             });
         }
+        if parsed.data.is_none()
+            && parsed.order_id.is_none()
+            && parsed.order_hash.is_none()
+        {
+            let detail = format_api_error(
+                parsed.error.as_deref(),
+                parsed.message.as_deref(),
+                "POST /v2/orders returned missing data",
+            );
+            return Err(TimedRestErr {
+                error: PredictRestError::http(status, detail),
+                send_start_ns: Some(ok.send_start_ns),
+                send_done_ns: Some(ok.send_done_ns),
+            });
+        }
         Ok(TimedRestOk {
             value: parsed,
             send_start_ns: ok.send_start_ns,
@@ -599,7 +617,7 @@ impl PredictRestClient {
                     send_start_ns: first_start,
                     send_done_ns: last_done,
                 })?;
-            if resp.success == Some(false) {
+            if resp.success == Some(false) || (resp.success.is_none() && resp.error.is_some()) {
                 let detail = format_api_error(
                     resp.error.as_deref(),
                     resp.message.as_deref(),
@@ -666,7 +684,7 @@ impl PredictRestClient {
                     send_start_ns: first_start,
                     send_done_ns: last_done,
                 })?;
-            if resp.success == Some(false) {
+            if resp.success == Some(false) || (resp.success.is_none() && resp.error.is_some()) {
                 let detail = format_api_error(
                     resp.error.as_deref(),
                     resp.message.as_deref(),

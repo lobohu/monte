@@ -213,21 +213,55 @@ fn remove_by_hash_on_omitted_order_id_and_ambiguous_submit_intercept() {
     let (mut venue, _) =
         connect_predict_live_venue_with_limits(server.config(), fast_limits()).unwrap();
 
-    // 1. POST /v2/orders omits orderId -> Cancel must fall back to remove-by-hash.
+    // 1. POST /v2/orders omits orderId -> OrderManager echoes Accepted.venue_order_id
+    //    (which is the order_hash) back into cancel() and cancel_all(); worker MUST
+    //    still route both to POST /v2/orders/remove-by-hash and NEVER /v2/orders/remove.
     venue
         .submit(submit_req("rbh-1", Side::Buy, 0.50, 4.0, OrderType::Limit, false))
         .unwrap();
     let acc = wait_for_events(&mut venue, 1);
-    assert!(matches!(&acc[0], OrderEvent::Accepted { .. }));
-    venue.cancel(cancel_req("rbh-1", None, Side::Buy, 2_000)).unwrap();
+    let echoed_hash_vid = match &acc[0] {
+        OrderEvent::Accepted { venue_order_id, .. } => venue_order_id.clone(),
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+    venue
+        .cancel(cancel_req("rbh-1", Some(echoed_hash_vid), Side::Buy, 2_000))
+        .unwrap();
     let cxl = wait_for_events(&mut venue, 1);
     assert!(matches!(&cxl[0], OrderEvent::CancelAccepted { .. }));
     assert_eq!(server.state.lock().unwrap().remove_by_hash_calls.len(), 1);
     assert!(server.state.lock().unwrap().remove_calls.is_empty());
 
-    // 2. Ambiguous 503 submit (order never landed) -> recovery MUST send remove-by-hash
-    //    before waiting 2x 404 grace and finalizing Rejected(NotSent).
-    server.state.lock().unwrap().reject_post_order_with = Some((503, "gateway timeout".to_owned()));
+    // Also verify cancel_all with echoed hash venue_order_id uses remove-by-hash.
+    venue
+        .submit(submit_req("rbh-2", Side::Buy, 0.50, 4.0, OrderType::Limit, false))
+        .unwrap();
+    let acc2 = wait_for_events(&mut venue, 1);
+    let echoed_hash_vid2 = match &acc2[0] {
+        OrderEvent::Accepted { venue_order_id, .. } => venue_order_id.clone(),
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+    venue
+        .cancel_all(vec![cancel_req(
+            "rbh-2",
+            Some(echoed_hash_vid2),
+            Side::Buy,
+            2_500,
+        )])
+        .unwrap();
+    let cxl2 = wait_for_events(&mut venue, 1);
+    assert!(matches!(&cxl2[0], OrderEvent::CancelAccepted { .. }));
+    assert_eq!(server.state.lock().unwrap().remove_by_hash_calls.len(), 2);
+    assert!(server.state.lock().unwrap().remove_calls.is_empty());
+
+    // 2. Ambiguous 503 submit (order never landed) with first remove-by-hash
+    //    speed-bump rejected -> recovery MUST retry remove-by-hash until accepted,
+    //    wait 2x 404 grace, and finalize Rejected(NotSent).
+    {
+        let mut st = server.state.lock().unwrap();
+        st.reject_post_order_with = Some((503, "gateway timeout".to_owned()));
+        st.remove_mode_rejected_count = 1;
+    }
     venue
         .submit(submit_req("rbh-amb", Side::Buy, 0.50, 4.0, OrderType::Limit, false))
         .unwrap();
@@ -249,7 +283,8 @@ fn remove_by_hash_on_omitted_order_id_and_ambiguous_submit_intercept() {
             ..
         }
     ));
-    assert!(server.state.lock().unwrap().remove_by_hash_calls.len() >= 2);
+    // 2 explicit hash cancels + at least 2 recovery remove-by-hash attempts (1st rejected, 2nd succeeded).
+    assert!(server.state.lock().unwrap().remove_by_hash_calls.len() >= 4);
 }
 
 #[test]
@@ -412,29 +447,59 @@ fn startup_refuses_when_resting_order_cannot_be_cancelled_in_three_rounds() {
 }
 
 #[test]
-fn slow_rest_submit_does_not_block_ws_heartbeat_echo() {
-    let mut init = FakePredictState::default();
-    init.post_order_delay_ms = 300;
-    let server = FakePredictServer::start(init);
+fn slow_rest_submit_does_not_block_ws_heartbeat_or_concurrent_cancel() {
+    let server = FakePredictServer::start(FakePredictState::default());
     let (mut venue, _) =
         connect_predict_live_venue_with_limits(server.config(), fast_limits()).unwrap();
 
-    // Start slow POST /v2/orders (300ms delay), then immediately push a WS heartbeat.
+    // Place a resting order first while POST /v2/orders is fast.
+    venue
+        .submit(submit_req("rest-fast", Side::Buy, 0.45, 4.0, OrderType::Limit, true))
+        .unwrap();
+    let acc = wait_for_events(&mut venue, 1);
+    let vid = match &acc[0] {
+        OrderEvent::Accepted { venue_order_id, .. } => venue_order_id.clone(),
+        other => panic!("expected Accepted, got {other:?}"),
+    };
+
+    // Now delay POST /v2/orders by 300ms, submit slow-1, and immediately send
+    // BOTH a WS heartbeat AND a Cancel for rest-fast.
+    server.state.lock().unwrap().post_order_delay_ms = 300;
     let started = Instant::now();
     venue
         .submit(submit_req("slow-1", Side::Buy, 0.50, 4.0, OrderType::Limit, false))
         .unwrap();
-    std::thread::sleep(Duration::from_millis(30));
+    std::thread::sleep(Duration::from_millis(20));
+    venue
+        .cancel(cancel_req("rest-fast", Some(vid), Side::Buy, 2_000))
+        .unwrap();
     server.push_ws(
         r#"{"type":"M","topic":"heartbeat","data":1734567999000}"#.to_owned(),
         false,
     );
 
-    // Heartbeat echo must arrive well BEFORE the 300ms REST response completes!
+    // BOTH heartbeat echo AND CancelAccepted(rest-fast) must complete well BEFORE
+    // the 300ms slow submit finishes (proving FuturesUnordered decoupling).
     let deadline = Instant::now() + Duration::from_millis(220);
     let mut echoed_fast = false;
+    let mut cancelled_fast = false;
+    let mut delayed_accepted = false;
     while Instant::now() < deadline {
-        let _ = venue.poll();
+        for ev in venue.poll() {
+            match ev {
+                OrderEvent::CancelAccepted {
+                    internal_order_id, ..
+                } if internal_order_id.as_str() == "rest-fast" => {
+                    cancelled_fast = true;
+                }
+                OrderEvent::Accepted {
+                    internal_order_id, ..
+                } if internal_order_id.as_str() == "slow-1" => {
+                    delayed_accepted = true;
+                }
+                _ => {}
+            }
+        }
         if server
             .state
             .lock()
@@ -443,6 +508,8 @@ fn slow_rest_submit_does_not_block_ws_heartbeat_echo() {
             .contains(&1734567999000)
         {
             echoed_fast = true;
+        }
+        if echoed_fast && cancelled_fast {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -452,8 +519,43 @@ fn slow_rest_submit_does_not_block_ws_heartbeat_echo() {
         "WS heartbeat echo was blocked by slow REST submit (elapsed={:?})",
         started.elapsed()
     );
+    assert!(
+        cancelled_fast,
+        "Cancel of independent resting order was blocked behind slow REST submit (elapsed={:?})",
+        started.elapsed()
+    );
 
     // And the delayed submit still completes normally afterwards.
-    let evs = wait_for_events(&mut venue, 1);
-    assert!(matches!(&evs[0], OrderEvent::Accepted { .. }));
+    if !delayed_accepted {
+        let evs = wait_for_events(&mut venue, 1);
+        assert!(matches!(
+            &evs[0],
+            OrderEvent::Accepted {
+                internal_order_id, ..
+            } if internal_order_id.as_str() == "slow-1"
+        ));
+    }
+}
+
+#[test]
+fn reconnect_refreshes_jwt_when_ws_subscribe_rejects_stale_token() {
+    let server = FakePredictServer::start(FakePredictState::default());
+    let (mut venue, _) =
+        connect_predict_live_venue_with_limits(server.config(), fast_limits()).unwrap();
+    assert_eq!(server.state.lock().unwrap().auth_count, 1);
+
+    // Reject the first reconnect WS subscribe (simulating JWT revoked right after
+    // settlement); recover() must mint a fresh JWT on retry and succeed.
+    server.state.lock().unwrap().reject_ws_sub_once = true;
+    server.drop_ws();
+
+    wait_for_ws_connections(&server, &mut venue, 3);
+    assert!(venue.check_health().is_ok());
+    let st = server.state.lock().unwrap();
+    assert!(st.auth_count >= 2, "expected reconnect retry to re-authenticate");
+    assert_ne!(
+        st.ws_sub_topics[0],
+        *st.ws_sub_topics.last().unwrap(),
+        "expected fresh JWT topic after WS subscribe rejection"
+    );
 }

@@ -2,9 +2,7 @@
 //! inference, and confirmed-fill accounting for [`PredictOrderTracker`].
 
 use super::super::rest::{RestActivity, RestOrder, activity_dedup_keys, parse_rfc3339_to_ns};
-use super::super::units::{
-    WEI_SCALE, mul_div_floor_u128, mul_div_round_u128, parse_wei_u128, wei_to_f64,
-};
+use super::super::units::{WEI_SCALE, mul_div_round_u128, parse_wei_u128, wei_to_f64};
 use super::{
     FILL_EPSILON, PredictOrderTracker, derive_price_wei_opt, fills_match, normalized_lower_opt,
     normalized_opt, scoped_key, wrap_event,
@@ -295,39 +293,47 @@ impl PredictOrderTracker {
             Some(raw) => Some(parse_wei_u128(raw).map_err(ExecutionError::new)?),
             None => None,
         };
-        let (price, price_wei) = if let Some(raw) = price_wei_opt {
-            let pw = parse_wei_u128(raw).map_err(ExecutionError::new)?;
+        let fee_wei = match fee_wei_opt {
+            Some(raw) => parse_wei_u128(raw).map_err(ExecutionError::new)?,
+            None => 0,
+        };
+        let fee_raw = wei_to_f64(fee_wei);
+        let explicit_price_wei = match price_wei_opt {
+            Some(raw) => Some(parse_wei_u128(raw).map_err(ExecutionError::new)?),
+            None => None,
+        };
+        let limit_price_wei = (order.limit_price * (WEI_SCALE as f64)).round() as u128;
+        let fee_in_shares = infer_fee_in_shares(
+            order.side,
+            fee_type_opt,
+            fee_wei,
+            shares_wei,
+            explicit_price_wei,
+            limit_price_wei,
+            collateral_wei_parsed,
+        );
+        let (price, price_wei) = if let Some(pw) = explicit_price_wei {
             (wei_to_f64(pw), pw)
         } else if let Some(col_wei) = collateral_wei_parsed {
-            let pw = mul_div_round_u128(col_wei, WEI_SCALE, shares_wei).ok_or_else(|| {
+            let effective_col = if order.side == Side::Buy && !fee_in_shares && col_wei > fee_wei {
+                col_wei - fee_wei
+            } else {
+                col_wei
+            };
+            let pw = mul_div_round_u128(effective_col, WEI_SCALE, shares_wei).ok_or_else(|| {
                 ExecutionError::new(format!(
                     "Predict fill {fill_id} collateral/shares price overflow"
                 ))
             })?;
             (wei_to_f64(pw), pw)
         } else {
-            let pw = (order.limit_price * (WEI_SCALE as f64)).round() as u128;
-            (order.limit_price, pw)
+            (order.limit_price, limit_price_wei)
         };
         if !price.is_finite() || price <= 0.0 {
             return Err(ExecutionError::new(format!(
                 "Predict fill {fill_id} has non-positive price {price}"
             )));
         }
-
-        let fee_wei = match fee_wei_opt {
-            Some(raw) => parse_wei_u128(raw).map_err(ExecutionError::new)?,
-            None => 0,
-        };
-        let fee_raw = wei_to_f64(fee_wei);
-        let fee_in_shares = infer_fee_in_shares(
-            order.side,
-            fee_type_opt,
-            fee_wei,
-            shares_wei,
-            price_wei,
-            collateral_wei_parsed,
-        );
         let (fee_quote, fee_shares) = if fee_in_shares {
             (fee_raw * price, fee_raw)
         } else {
@@ -398,7 +404,8 @@ fn infer_fee_in_shares(
     fee_type_opt: Option<&str>,
     fee_wei: u128,
     shares_wei: u128,
-    price_wei: u128,
+    explicit_price_wei: Option<u128>,
+    limit_price_wei: u128,
     collateral_wei_opt: Option<u128>,
 ) -> bool {
     if fee_wei == 0 {
@@ -415,12 +422,15 @@ fn infer_fee_in_shares(
     match side {
         // Sell proceeds are USDT collateral; fees are deducted in COLLATERAL.
         Side::Sell => false,
-        // Buy proceeds are outcome shares: if collateralAmount ≈ amount * price + fee,
-        // fee was added to USDT collateral; if collateralAmount ≈ amount * price (or
-        // absent), fee was deducted from received outcome shares.
+        // Buy proceeds are outcome shares: compare collateralAmount against
+        // amount * reference_price (using explicit price when available, else
+        // the order's limit price to avoid a tautology from col/shares).
+        // If collateralAmount ≈ gross + fee, fee was paid in COLLATERAL;
+        // otherwise fee was deducted in SHARES.
         Side::Buy => {
+            let ref_price_wei = explicit_price_wei.unwrap_or(limit_price_wei);
             if let Some(col_wei) = collateral_wei_opt
-                && let Some(gross_wei) = mul_div_floor_u128(shares_wei, price_wei, WEI_SCALE)
+                && let Some(gross_wei) = mul_div_round_u128(shares_wei, ref_price_wei, WEI_SCALE)
             {
                 let diff_with_fee = col_wei.abs_diff(gross_wei.saturating_add(fee_wei));
                 let diff_gross = col_wei.abs_diff(gross_wei);

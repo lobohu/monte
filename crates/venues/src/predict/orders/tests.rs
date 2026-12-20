@@ -235,6 +235,26 @@ fn shares_fee_inference_and_sell_net_position_accounting() {
         other => panic!("expected Filled, got {other:?}"),
     }
     assert!((tracker.session_net_fill_qty() - 19.6).abs() < 1e-9);
+
+    // 5. REST Buy with price OMITTED and collateralAmount == amount * limit_price + fee
+    //    must infer COLLATERAL (not tautologically SHARES) and strip fee from fill price.
+    let buy_no_price_col = InternalOrderId::from("buy-no-price-col");
+    tracker.register_pending(buy_no_price_col.clone(), "0xaa05", Side::Buy, 0.50, 10.0);
+    let act_no_price_col: RestActivity = serde_json::from_str(
+        r#"{"name":"MATCH_SUCCESS","transactionHash":"0xtx-npc","marketId":5330286,"orderHash":"0xaa05","amount":"10000000000000000000","collateralAmount":"5200000000000000000","fee":"200000000000000000"}"#,
+    )
+    .unwrap();
+    let evs = tracker.reconcile_activity(&act_no_price_col, 500).unwrap();
+    match &evs[1].event {
+        OrderEvent::Filled {
+            price, fee_quote, ..
+        } => {
+            assert!((*price - 0.50).abs() < 1e-9, "got price {price}");
+            assert!((*fee_quote - 0.20).abs() < 1e-9, "got fee_quote {fee_quote}");
+        }
+        other => panic!("expected Filled, got {other:?}"),
+    }
+    assert!((tracker.session_net_fill_qty() - 29.6).abs() < 1e-9);
 }
 
 #[test]

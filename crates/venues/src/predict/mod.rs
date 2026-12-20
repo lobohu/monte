@@ -363,6 +363,30 @@ fn resolve_consistent_flag(
     }
 }
 
+async fn read_body_bounded(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    strict: bool,
+) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            if strict {
+                return Err(format!("response body exceeded {max_bytes}-byte safety limit"));
+            }
+            let remaining = max_bytes.saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..remaining]);
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if strict {
+        String::from_utf8(buf).map_err(|e| format!("non-UTF-8 response body: {e}"))
+    } else {
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+}
+
 fn truncate_error_body(body: &str) -> String {
     if body.len() <= MAX_ERROR_BODY_BYTES {
         return body.to_string();
@@ -540,14 +564,16 @@ async fn get_predict_json<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|error| format!("Predict request {url} failed: {error}"))?;
     let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|error| format!("Predict request {url} failed: {error}"))?;
     if !status.is_success() {
-        let preview = truncate_error_body(&body);
+        let preview = read_body_bounded(response, 4 * 1024, false)
+            .await
+            .map_err(|error| format!("Predict request {url} failed: {error}"))?;
+        let preview = truncate_error_body(&preview);
         return Err(format!("Predict request {url} failed: {status}: {preview}"));
     }
+    let body = read_body_bounded(response, 4 * 1024 * 1024, true)
+        .await
+        .map_err(|error| format!("Predict request {url} failed: {error}"))?;
     let envelope: ApiEnvelope<T> = serde_json::from_str(&body)
         .map_err(|error| format!("bad Predict response from {url}: {error}"))?;
     if !envelope.success {
@@ -555,7 +581,10 @@ async fn get_predict_json<T: serde::de::DeserializeOwned>(
             .message
             .or(envelope.error)
             .unwrap_or_else(|| "success=false".to_string());
-        return Err(format!("Predict request {url} rejected: {detail}"));
+        return Err(format!(
+            "Predict request {url} rejected: {}",
+            truncate_error_body(&detail)
+        ));
     }
     envelope
         .data
