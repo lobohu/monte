@@ -35,7 +35,7 @@ pub mod signing;
 pub mod units;
 
 pub use live::{
-    PredictBalanceParams, PredictLiveConfig, connect_predict_live_venue,
+    PredictBalanceClient, PredictBalanceParams, PredictLiveConfig, connect_predict_live_venue,
     read_predict_wallet_balances,
 };
 pub use rest::{PredictApiKey, PredictMarketInfo};
@@ -77,7 +77,8 @@ const MAX_ERROR_BODY_BYTES: usize = 512;
 /// `x-api-key` is never forwarded cross-origin on 3xx responses.
 pub fn rest_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| format!("failed to build Predict REST client: {err}"))

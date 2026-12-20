@@ -3643,4 +3643,90 @@ fn parses_and_validates_predict_venue_config() {
         RuntimeConfig::from_json(&predict_runtime_json(PREDICT_INSTRUMENT, &venue)),
         "venue.taker_fee_bps: Predict fills report their own fee, so it is not configurable",
     );
+
+    // market_id must fit in signed 64-bit integer (i64::MAX).
+    let huge_market = PREDICT_VENUE.replace(
+        "\"market_id\": 5330286",
+        "\"market_id\": 9223372036854775808",
+    );
+    assert_validation_message_contains(
+        RuntimeConfig::from_json(&predict_runtime_json(PREDICT_INSTRUMENT, &huge_market)),
+        "venue.market_id: must fit in a signed 64-bit integer",
+    );
+
+    // Testnet config omitting api_key_env is valid and marks is_testnet().
+    let testnet_no_key = format!(
+        "    \"instrument\": \"{PREDICT_INSTRUMENT}\",\n    \"market_id\": 5330286,\n    \"tick_size\": 0.01,\n    \"network\": \"testnet\""
+    );
+    let tn = RuntimeConfig::from_json(&predict_runtime_json(PREDICT_INSTRUMENT, &testnet_no_key))
+        .expect("testnet without api_key_env must be valid");
+    let tn_venue = tn.venues[0].as_predict().unwrap();
+    assert!(tn_venue.is_testnet());
+    assert_eq!(tn_venue.api_key_env, None);
+
+    // Two Predict venues sharing the same predict_account_address (case-insensitive) must fail validation.
+    let second_instr = "PREDICT.ETH-UPDOWN-5M-1797694200_UP_12345678";
+    let multi_json = format!(
+        r#"{{
+  "venues": [
+    {{
+      "type": "Predict",
+      "instrument": "{PREDICT_INSTRUMENT}",
+      "market_id": 5330286,
+      "tick_size": 0.01,
+      "wallet_type": "predict_account",
+      "predict_account_address": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+      "private_key_env": "PREDICT_KEY_1",
+      "api_key_env": "PREDICT_API_1"
+    }},
+    {{
+      "type": "Predict",
+      "instrument": "{second_instr}",
+      "market_id": 5330287,
+      "tick_size": 0.01,
+      "wallet_type": "predict_account",
+      "predict_account_address": "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+      "private_key_env": "PREDICT_KEY_2",
+      "api_key_env": "PREDICT_API_2"
+    }}
+  ],
+  "strategy": {{
+    "feeds": [
+      {{"instrument": "{PREDICT_INSTRUMENT}"}},
+      {{"instrument": "{second_instr}"}}
+    ],
+    "signals": [
+      {{"id": "Mid:a", "type": "Midpoint", "instrument": "{PREDICT_INSTRUMENT}"}},
+      {{"id": "Mid:b", "type": "Midpoint", "instrument": "{second_instr}"}}
+    ],
+    "actors": [
+      {{
+        "id": "Q:a",
+        "type": "Quoter",
+        "valuation": "Mid:a",
+        "instrument": "{PREDICT_INSTRUMENT}",
+        "quantity": 5.0,
+        "iterations_widen": 5,
+        "iterations_max": 5,
+        "baseline_edge_bps": 100.0,
+        "prop_skew_entry": 0,
+        "prop_skew_exit": 0,
+        "prop_maintain": 0.5,
+        "price_change_mode": "cancel_then_submit",
+        "post_only": true
+      }}
+    ],
+    "pnl_monitor_params": {{
+      "drawdown_reduce": 50,
+      "drawdown_shutdown": 100,
+      "pnl_mark_resume_delay_seconds": 0
+    }},
+    "pnl_mark_signal": "Mid:a"
+  }}
+}}"#
+    );
+    assert_validation_message_contains(
+        RuntimeConfig::from_json(&multi_json),
+        "venues[1].predict_account_address",
+    );
 }

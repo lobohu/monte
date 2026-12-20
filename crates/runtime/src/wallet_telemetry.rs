@@ -690,4 +690,23 @@ mod tests {
         };
         assert_eq!(balance_rpc_url(&source), Ok(None));
     }
+
+    #[test]
+    fn a_predict_account_is_read_without_requiring_global_rpc_url_env() {
+        let source = BalanceSource::Predict(monte_venues::predict::PredictBalanceParams {
+            market_id: 5330286,
+            position_id: Some("1000000000000000000".to_owned()),
+            outcome_label: "UP".to_owned(),
+            network: monte_venues::predict::signing::PredictNetwork::Testnet,
+            wallet_type: monte_venues::predict::signing::PredictWalletType::Eoa,
+            predict_account_address: None,
+            private_key_hex: zeroize::Zeroizing::new(
+                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".to_owned(),
+            ),
+            api_key: None,
+            rpc_url: None,
+            rest_url_override: None,
+        });
+        assert_eq!(balance_rpc_url(&source), Ok(None));
+    }
 }

@@ -74,9 +74,15 @@ pub(super) struct FakePredictState {
     pub remove_by_hash_calls: Vec<Vec<String>>,
     pub remove_mode_pending_once: bool,
     pub remove_mode_noop_once: bool,
+    pub remove_mode_rejected_count: usize,
+    pub omit_order_id_on_create: bool,
+    pub post_order_delay_ms: u64,
+    pub post_order_bodies: Vec<String>,
+    pub activity_fee_in_shares: bool,
     pub ws_connections: usize,
     pub ws_sub_topics: Vec<String>,
     pub ws_heartbeats_echoed: Vec<i64>,
+    pub ws_sync_echoed: usize,
     pub ws_saw_api_key_headers: Vec<Option<String>>,
     pub ws_outbound: Option<mpsc::UnboundedSender<WsServerCmd>>,
 }
@@ -101,9 +107,15 @@ impl Default for FakePredictState {
             remove_by_hash_calls: Vec::new(),
             remove_mode_pending_once: false,
             remove_mode_noop_once: false,
+            remove_mode_rejected_count: 0,
+            omit_order_id_on_create: false,
+            post_order_delay_ms: 0,
+            post_order_bodies: Vec::new(),
+            activity_fee_in_shares: false,
             ws_connections: 0,
             ws_sub_topics: Vec::new(),
             ws_heartbeats_echoed: Vec::new(),
+            ws_sync_echoed: 0,
             ws_saw_api_key_headers: Vec::new(),
             ws_outbound: None,
         }
@@ -194,6 +206,7 @@ impl FakePredictServer {
             ws_url_override: Some(self.ws_url.clone()),
             jwt_ttl_override: None,
             jwt_renew_after_override: None,
+            ws_silence_timeout_override: None,
         }
     }
 
@@ -231,6 +244,14 @@ async fn handle_http_conn(
         let Some((method, path, headers, body)) = read_http_request(&mut stream).await? else {
             return Ok(());
         };
+        let delay_ms = if method == "POST" && path == "/v2/orders" {
+            state.lock().unwrap().post_order_delay_ms
+        } else {
+            0
+        };
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
         let (status, resp_body) = route_http(&state, &method, &path, &headers, &body);
         let status_text = match status {
             200 => "OK",
@@ -303,9 +324,15 @@ fn route_http(
 ) -> (u16, String) {
     let mut st = state.lock().unwrap();
 
-    // BSC JSON-RPC mock for ERC20.balanceOf
+    // BSC JSON-RPC mock for Position ERC-1155 balanceOf(address,uint256) (0x00fdd58e)
+    // and USDT ERC-20 balanceOf(address) (0x70a08231).
     if method == "POST" && path == "/rpc" {
-        let hex_bal = format!("0x{:064x}", st.usdt_balance_wei);
+        let bal_wei = if body.contains("0x00fdd58e") || body.contains("00fdd58e") {
+            st.position_shares_wei
+        } else {
+            st.usdt_balance_wei
+        };
+        let hex_bal = format!("0x{:064x}", bal_wei);
         return (200, format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{hex_bal}"}}"#));
     }
 
@@ -355,6 +382,7 @@ fn route_http(
     }
 
     if method == "POST" && path == "/v2/orders" {
+        st.post_order_bodies.push(body.to_owned());
         if let Some((code, msg)) = st.reject_post_order_with.take() {
             if code >= 500 && st.ambiguous_post_order_landed {
                 st.ambiguous_post_order_landed = false;
@@ -383,6 +411,12 @@ fn route_http(
         };
         st.open_orders.push(rec.clone());
         st.orders_by_hash.insert(rec.order_hash.clone(), rec);
+        if st.omit_order_id_on_create {
+            return (
+                201,
+                format!(r#"{{"success":true,"data":{{"orderHash":"{hash}"}}}}"#),
+            );
+        }
         return (
             201,
             format!(
@@ -410,6 +444,16 @@ fn route_http(
                 200,
                 format!(
                     r#"{{"success":true,"removed":[],"noop":{},"rejected":[],"pending":[]}}"#,
+                    serde_json::to_string(&ids).unwrap()
+                ),
+            );
+        }
+        if st.remove_mode_rejected_count > 0 {
+            st.remove_mode_rejected_count -= 1;
+            return (
+                200,
+                format!(
+                    r#"{{"success":true,"removed":[],"noop":[],"rejected":{},"pending":[]}}"#,
                     serde_json::to_string(&ids).unwrap()
                 ),
             );
@@ -451,6 +495,16 @@ fn route_http(
     if method == "POST" && path == "/v2/orders/remove-by-hash" {
         let hashes = extract_json_string_array(body, "hashes");
         st.remove_by_hash_calls.push(hashes.clone());
+        if st.remove_mode_rejected_count > 0 {
+            st.remove_mode_rejected_count -= 1;
+            return (
+                200,
+                format!(
+                    r#"{{"success":true,"removed":[],"noop":[],"rejected":{},"pending":[]}}"#,
+                    serde_json::to_string(&hashes).unwrap()
+                ),
+            );
+        }
         let mut removed = Vec::new();
         let mut noop = Vec::new();
         for h in hashes {
@@ -523,13 +577,32 @@ fn route_http(
             .iter()
             .map(|a| {
                 format!(
-                    r#"{{"name":"MATCH_SUCCESS","createdAt":"2026-12-20T00:00:01Z","transactionHash":"{}","marketId":{},"positionId":"{TEST_POSITION_ID}","orderId":"{}","orderHash":"{}","amount":"{}","price":"{}","fee":"{}"}}"#,
+                    r#"{{"name":"MATCH_SUCCESS","createdAt":"{}","transactionHash":"{}","marketId":{},"positionId":"{TEST_POSITION_ID}","orderId":"{}","orderHash":"{}","amount":"{}","price":"{}","collateralAmount":"{}","fee":"{}"}}"#,
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
                     a.settlement_id,
                     a.market_id,
                     a.order_id,
                     a.order_hash,
                     a.shares_wei,
                     a.price_wei,
+                    // Gross collateral + fee when fee_wei != 0 in default legacy records,
+                    // matching existing test expectations that fee was paid in COLLATERAL.
+                    {
+                        let s = a.shares_wei.parse::<u128>().unwrap_or(0);
+                        let p = a.price_wei.parse::<u128>().unwrap_or(0);
+                        let f = a.fee_wei.parse::<u128>().unwrap_or(0);
+                        let gross = crate::predict::units::mul_div_floor_u128(
+                            s,
+                            p,
+                            crate::predict::units::WEI_SCALE,
+                        )
+                        .unwrap_or(0);
+                        if st.activity_fee_in_shares {
+                            gross
+                        } else {
+                            gross.saturating_add(f)
+                        }
+                    },
                     a.fee_wei,
                 )
             })
@@ -615,7 +688,12 @@ async fn handle_ws_conn(
                     stream.flush().await?;
                 } else if text.contains(r#""method":"heartbeat""#) {
                     if let Some(ts) = extract_json_i64(&text, "data") {
-                        state.lock().unwrap().ws_heartbeats_echoed.push(ts);
+                        let mut st = state.lock().unwrap();
+                        if ts < 0 {
+                            st.ws_sync_echoed += 1;
+                        } else {
+                            st.ws_heartbeats_echoed.push(ts);
+                        }
                     }
                 }
             }
@@ -792,7 +870,22 @@ pub(super) fn wait_for_ws_connections(
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         let _ = venue.poll();
-        if server.state.lock().unwrap().ws_connections >= expected {
+        let ready = {
+            let st = server.state.lock().unwrap();
+            st.ws_connections >= expected && st.ws_sub_topics.len() >= expected
+        };
+        if ready {
+            // Probe run_session() with a sentinel heartbeat so the caller never
+            // submits before recover()'s post-connect drain finishes.
+            let before = server.state.lock().unwrap().ws_sync_echoed;
+            server.push_ws(r#"{"type":"M","topic":"heartbeat","data":-1}"#.to_owned(), false);
+            while Instant::now() < deadline {
+                let _ = venue.poll();
+                if server.state.lock().unwrap().ws_sync_echoed > before {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             return;
         }
         std::thread::sleep(Duration::from_millis(10));

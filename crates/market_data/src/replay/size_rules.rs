@@ -329,20 +329,21 @@ fn based_rules(definition: &Value) -> Result<RecordedSizeRules> {
     })
 }
 
-/// Polymarket outcome shares size in 0.01-share lots (2 decimal places across
-/// every tick size in `ROUNDING_CONFIG`) and enforce `min_order_size` from the
-/// recorded market definition.
-/// Predict.fun outcome shares size in 0.01-share lots (`size_units = 100.0`),
-/// with a 1.0-share GTD minimum quantity and 1.0 USDT minimum bid notional,
-/// matching `predict_order_rules` in `monte_runtime::order_rules`.
+/// Predict.fun outcome shares size in 0.01-share lots (`size_units = 100.0`)
+/// with a 1.0-share GTD minimum quantity, matching `predict_order_rules` in
+/// `monte_runtime::order_rules` (the 1.0 USDT notional floor is Buy-only and
+/// must not block low-price Sell inventory flattening).
 fn predict_rules(_definition: &Value) -> Result<RecordedSizeRules> {
     Ok(RecordedSizeRules {
         size_units: Some(100.0),
-        min_notional: Some(1.0),
+        min_notional: None,
         min_quantity: Some(1.0),
     })
 }
 
+/// Polymarket outcome shares size in 0.01-share lots (2 decimal places across
+/// every tick size in `ROUNDING_CONFIG`) and enforce `min_order_size` from the
+/// recorded market definition.
 fn polymarket_rules(definition: &Value) -> Result<RecordedSizeRules> {
     let min_quantity = decimal_field(definition, "min_order_size")?
         .map(|min| {
@@ -960,6 +961,20 @@ mod tests {
                 min_notional: None,
                 min_quantity: Some(10.0),
             }
+        );
+    }
+
+    #[test]
+    fn predict_rules_match_hundredth_share_lot_and_one_share_minimum_without_sell_notional_block() {
+        let expected = RecordedSizeRules {
+            size_units: Some(100.0),
+            min_notional: None,
+            min_quantity: Some(1.0),
+        };
+        assert_eq!(predict_rules(&json!({})).unwrap(), expected);
+        assert_eq!(
+            predict_rules(&json!({ "protocol": "PREDICT", "decimal_precision": 2 })).unwrap(),
+            expected
         );
     }
 

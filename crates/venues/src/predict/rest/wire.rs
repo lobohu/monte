@@ -2,17 +2,20 @@
 //! (`PREDICT` protocol V2). Zero `serde_json::Value` / `json!()`.
 
 use super::super::units::parse_wei_u128;
+use chrono::DateTime;
 use monte_execution::RejectReason;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
 pub(crate) const MAX_ERROR_BODY_BYTES: usize = 512;
 
-/// REST error preserving optional HTTP status for `RejectReason` mapping.
+/// REST error preserving optional HTTP status and definitive-reject marker for
+/// `RejectReason` mapping.
 #[derive(Clone, Debug)]
 pub struct PredictRestError {
     pub status: Option<u16>,
     pub message: String,
+    pub definitive_reject: bool,
 }
 
 impl PredictRestError {
@@ -20,6 +23,7 @@ impl PredictRestError {
         Self {
             status: None,
             message: message.into(),
+            definitive_reject: false,
         }
     }
 
@@ -27,7 +31,20 @@ impl PredictRestError {
         Self {
             status: Some(status),
             message: message.into(),
+            definitive_reject: false,
         }
+    }
+
+    pub fn definitive_reject(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            status: Some(status),
+            message: message.into(),
+            definitive_reject: true,
+        }
+    }
+
+    pub fn is_definitive_submit_reject(&self) -> bool {
+        self.definitive_reject || is_definitive_submit_reject(self.status)
     }
 }
 
@@ -124,11 +141,35 @@ where
 #[derive(Deserialize)]
 pub(super) struct Envelope<T> {
     #[serde(default)]
-    #[allow(dead_code)]
     pub(super) success: bool,
     pub(super) data: Option<T>,
     #[serde(default)]
     pub(super) cursor: Option<String>,
+    #[serde(default)]
+    pub(super) error: Option<String>,
+    #[serde(default)]
+    pub(super) message: Option<String>,
+}
+
+impl<T> Envelope<T> {
+    pub(super) fn into_data(
+        self,
+        status: u16,
+        endpoint: &str,
+    ) -> Result<(T, Option<String>), PredictRestError> {
+        if !self.success {
+            let detail = format_api_error(
+                self.error.as_deref(),
+                self.message.as_deref(),
+                &format!("{endpoint} returned success=false"),
+            );
+            return Err(PredictRestError::http(status, detail));
+        }
+        let data = self.data.ok_or_else(|| {
+            PredictRestError::http(status, format!("{endpoint} returned missing data"))
+        })?;
+        Ok((data, self.cursor))
+    }
 }
 
 #[derive(Deserialize)]
@@ -225,6 +266,10 @@ pub(super) struct RemoveByHashBody<'a> {
 pub struct RemoveOrdersResponse {
     #[serde(default)]
     pub success: Option<bool>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
     #[serde(default, deserialize_with = "deserialize_vec_string_or_u64")]
     pub removed: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_vec_string_or_u64")]
@@ -348,7 +393,7 @@ impl RestActivityFee {
 
     pub fn fee_type(&self) -> Option<&str> {
         match self {
-            Self::Wei(_) => Some("COLLATERAL"),
+            Self::Wei(_) => None,
             Self::Object(obj) => obj.fee_type.as_deref(),
         }
     }
@@ -450,6 +495,69 @@ impl RestActivity {
     pub fn resolved_fee_type(&self) -> Option<&str> {
         self.fee.as_ref().and_then(RestActivityFee::fee_type)
     }
+
+    pub fn event_ts_ns(&self) -> Option<u64> {
+        self.timestamp_ms
+            .and_then(normalize_epoch_to_ns)
+            .or_else(|| self.created_at.as_deref().and_then(parse_rfc3339_to_ns))
+    }
+}
+
+pub(crate) fn activity_dedup_keys(act: &RestActivity) -> Vec<String> {
+    let scope = act
+        .order_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            act.order_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let mut keys = Vec::new();
+    if let Some(sid) = act.settlement_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        keys.push(format!("sid:{scope}:{sid}"));
+    }
+    if let Some(tx) = act
+        .transaction_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+    {
+        keys.push(format!("tx:{scope}:{tx}"));
+    }
+    if let Some(id) = act.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        keys.push(format!("id:{scope}:{id}"));
+    }
+    keys
+}
+
+pub(crate) fn normalize_epoch_to_ns(raw: i64) -> Option<u64> {
+    let v = u64::try_from(raw).ok()?;
+    if v == 0 {
+        return None;
+    }
+    if v >= 1_000_000_000_000_000_000 {
+        Some(v)
+    } else if v >= 1_000_000_000_000_000 {
+        v.checked_mul(1_000)
+    } else if v >= 1_000_000_000_000 {
+        v.checked_mul(1_000_000)
+    } else {
+        v.checked_mul(1_000_000_000)
+    }
+}
+
+pub(crate) fn parse_rfc3339_to_ns(raw: &str) -> Option<u64> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .and_then(|dt| dt.timestamp_nanos_opt())
+        .and_then(|ns| u64::try_from(ns).ok())
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -530,9 +638,6 @@ impl RestPosition {
 #[derive(Deserialize)]
 struct ErrorBody {
     #[serde(default)]
-    #[allow(dead_code)]
-    code: Option<u16>,
-    #[serde(default)]
     error: Option<String>,
     #[serde(default)]
     message: Option<String>,
@@ -592,6 +697,7 @@ pub fn classify_submit_reject(status: Option<u16>, message: &str) -> RejectReaso
         || lower.contains("immediate match")
         || lower.contains("self trade")
         || lower.contains("self_trade")
+        || lower.contains("selftrade")
     {
         return RejectReason::PostOnlyWouldCross(message.to_owned());
     }
@@ -655,6 +761,14 @@ pub fn classify_cancel_reject(status: Option<u16>, message: &str) -> RejectReaso
     {
         return RejectReason::RateLimited(message.to_owned());
     }
+    if lower.contains("removallocked")
+        || lower.contains("removal_locked")
+        || lower.contains("removal locked")
+        || lower.contains("speed bump")
+        || lower.contains("speedbump")
+    {
+        return RejectReason::VenueError(message.to_owned());
+    }
     if lower.contains("already filled") || lower.contains("fully filled") {
         return RejectReason::OrderAlreadyFilled;
     }
@@ -673,23 +787,35 @@ pub fn classify_cancel_reject(status: Option<u16>, message: &str) -> RejectReaso
     RejectReason::VenueError(message.to_owned())
 }
 
+pub(crate) fn format_api_error(
+    code: Option<&str>,
+    msg: Option<&str>,
+    fallback: &str,
+) -> String {
+    let code = code.map(str::trim).filter(|s| !s.is_empty());
+    let msg = msg.map(str::trim).filter(|s| !s.is_empty());
+    match (code, msg) {
+        (Some(c), Some(m)) if !m.eq_ignore_ascii_case(c) => {
+            truncate_error_body(&format!("{c}: {m}"))
+        }
+        (Some(c), _) => truncate_error_body(c),
+        (None, Some(m)) => truncate_error_body(m),
+        (None, None) => truncate_error_body(fallback),
+    }
+}
+
 pub(super) fn extract_error_detail(body: &str) -> String {
     if let Ok(parsed) = serde_json::from_str::<ErrorBody>(body) {
         let code = parsed.error.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let msg = parsed.message.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        match (code, msg) {
-            (Some(c), Some(m)) if !m.eq_ignore_ascii_case(c) => {
-                return truncate_error_body(&format!("{c}: {m}"));
-            }
-            (Some(c), _) => return truncate_error_body(c),
-            (None, Some(m)) => return truncate_error_body(m),
-            (None, None) => {}
+        if code.is_some() || msg.is_some() {
+            return format_api_error(code, msg, body);
         }
     }
     truncate_error_body(body)
 }
 
-pub(super) fn truncate_error_body(body: &str) -> String {
+pub(crate) fn truncate_error_body(body: &str) -> String {
     let trimmed = body.trim();
     if trimmed.len() <= MAX_ERROR_BODY_BYTES {
         return trimmed.to_owned();

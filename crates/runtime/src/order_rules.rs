@@ -215,19 +215,24 @@ pub fn travix_order_rules(
     )
 }
 
-/// Polymarket: 0.01-share lot grid (`SHARE_LOT_UNITS = 100.0`) and `min_order_size`
-/// from the venue's live `/book` / `/markets` response, matching `recorded_size_rules`.
-/// Predict.fun: 0.01-share lot grid (`SHARE_LOT_UNITS = 100.0`), 1.0-share GTD
-/// minimum quantity, and 1.0 USDT minimum bid notional, matching
-/// `recorded_size_rules` in `monte_market_data::replay::size_rules`.
+/// Predict.fun: 0.01-share lot grid (`SHARE_LOT_UNITS = 100.0`) and 1.0-share
+/// GTD minimum quantity, matching `recorded_size_rules` in
+/// `monte_market_data::replay::size_rules`.
+///
+/// Predict's 1.0 USDT minimum notional applies only to **Buy** orders (enforced
+/// per-side in `monte_venues::predict::units::quantize_order_wei`); leaving
+/// `min_notional = 0.0` avoids blocking low-price **Sell** orders that reduce
+/// small outcome-share inventory.
 pub fn predict_order_rules() -> OrderSizeRules {
     OrderSizeRules {
         size_units: Some(monte_venues::predict::units::SHARE_LOT_UNITS),
-        min_notional: monte_venues::predict::units::MIN_ORDER_NOTIONAL,
+        min_notional: 0.0,
         min_quantity: monte_venues::predict::units::MIN_ORDER_QUANTITY,
     }
 }
 
+/// Polymarket: 0.01-share lot grid (`SHARE_LOT_UNITS = 100.0`) and `min_order_size`
+/// from the venue's live `/book` / `/markets` response, matching `recorded_size_rules`.
 pub fn polymarket_order_rules(
     info: &monte_venues::polymarket::PolymarketMarketInfo,
 ) -> OrderSizeRules {
@@ -518,6 +523,18 @@ mod tests {
         assert_eq!(rules.size_units, Some(100_000.0));
         assert_eq!(rules.min_quantity, 0.0001);
         assert_eq!(rules.min_notional, 0.0);
+    }
+
+    #[test]
+    fn predict_rules_match_replay_and_allow_low_price_sell_flattening() {
+        let rules = predict_order_rules();
+        assert_eq!(rules.size_units, Some(100.0));
+        assert_eq!(rules.min_quantity, 1.0);
+        assert_eq!(rules.min_notional, 0.0);
+        // 2 shares at 0.10 USDT (0.20 notional) must pass strategy rules so Sell
+        // inventory flattening is not blocked; Buy 1.0 USDT floor is per-side.
+        assert!(rules.meets_minimum(2.0, 0.10));
+        assert!(!rules.meets_minimum(0.99, 0.50));
     }
 
     #[test]

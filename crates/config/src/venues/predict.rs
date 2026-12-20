@@ -97,6 +97,10 @@ pub(crate) fn validate_predict_venue(
     match venue.market_id {
         None => errors.push(ValidationError::new("venue.market_id", "missing integer field")),
         Some(0) => errors.push(ValidationError::new("venue.market_id", "must be positive")),
+        Some(id) if id > i64::MAX as u64 => errors.push(ValidationError::new(
+            "venue.market_id",
+            "must fit in a signed 64-bit integer",
+        )),
         Some(_) => {}
     }
     match venue.tick_size {

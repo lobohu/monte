@@ -2,19 +2,22 @@
 //! (`predictWalletEvents/<JWT>`, `heartbeat`, `system` reconnect notice).
 //! Zero `serde_json::Value` / `json!()`.
 
-use super::super::rest::deserialize_opt_string_or_u64;
-use chrono::DateTime;
+use super::super::rest::{
+    deserialize_opt_string_or_u64, normalize_epoch_to_ns, parse_rfc3339_to_ns, truncate_error_body,
+};
 use monte_core::Timestamp;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
+use std::fmt;
+use zeroize::Zeroizing;
 
 /// Typed outbound WS subscribe request (single topic per Predict WS spec).
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+/// Holds the JWT-bearing topic string in zeroizing memory.
 pub struct WsSubscribeRequest {
     pub method: &'static str,
     pub request_id: u64,
-    pub params: [String; 1],
+    topic: Zeroizing<String>,
 }
 
 impl WsSubscribeRequest {
@@ -22,8 +25,18 @@ impl WsSubscribeRequest {
         Self {
             method: "subscribe",
             request_id,
-            params: [format!("predictWalletEvents/{jwt}")],
+            topic: Zeroizing::new(format!("predictWalletEvents/{jwt}")),
         }
+    }
+}
+
+impl Serialize for WsSubscribeRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut st = serializer.serialize_struct("WsSubscribeRequest", 3)?;
+        st.serialize_field("method", self.method)?;
+        st.serialize_field("requestId", &self.request_id)?;
+        st.serialize_field("params", &[self.topic.as_str()])?;
+        st.end()
     }
 }
 
@@ -69,10 +82,57 @@ struct RawWsError {
     code: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct SystemEventData<'a> {
+    #[serde(default)]
+    event: Option<&'a str>,
+}
+
+/// Deserialize a WS `timestamp` field that may be an integer epoch (s/ms/us/ns),
+/// an RFC3339 string, a numeric string, or null.
+fn deserialize_opt_timestamp_ns<'de, D>(deserializer: D) -> Result<Option<Timestamp>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Option<Timestamp>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("null, an epoch integer, or an RFC3339/numeric timestamp string")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            deserialize_opt_timestamp_ns(d)
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(normalize_epoch_to_ns(v))
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(i64::try_from(v).ok().and_then(normalize_epoch_to_ns))
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if let Some(ns) = parse_rfc3339_to_ns(trimmed) {
+                return Ok(Some(ns));
+            }
+            if let Ok(raw) = trimmed.parse::<i64>() {
+                return Ok(normalize_epoch_to_ns(raw));
+            }
+            Err(E::custom(format!("invalid Predict WS timestamp {v:?}")))
+        }
+    }
+    deserializer.deserialize_any(Visitor)
+}
+
 /// Exact 1e18-wei `Fill` fields from `predictWalletEvents` (`fill.*`).
-///
-/// Official Predict WS schema: `executedSizeWei`, `executedPriceWei`,
-/// `executedValueWei` (aliases retained defensively).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WsFillData {
@@ -98,8 +158,7 @@ pub struct WsFeeData {
     pub fee_type: Option<String>,
 }
 
-/// Minimal typed `details` metadata inside `predictWalletEvents` (only IDs/enums
-/// are read; rounded display strings in `details.*` are never used for fill math).
+/// Minimal typed `details` metadata inside `predictWalletEvents`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WsOrderDetails {
@@ -133,8 +192,8 @@ pub struct WalletEventPayload {
     pub is_maker: Option<bool>,
     #[serde(default)]
     pub kind: Option<String>,
-    #[serde(default)]
-    pub timestamp: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_opt_timestamp_ns")]
+    pub timestamp: Option<Timestamp>,
     #[serde(default)]
     pub timestamp_ms: Option<i64>,
     #[serde(default)]
@@ -158,11 +217,10 @@ impl WalletEventPayload {
     }
 
     pub fn venue_ts_ns(&self) -> Option<Timestamp> {
-        let ms = self.timestamp_ms.or(self.timestamp);
-        if let Some(raw) = ms {
-            return normalize_epoch_to_ns(raw);
-        }
-        self.created_at.as_deref().and_then(parse_rfc3339_to_ns)
+        self.timestamp_ms
+            .and_then(normalize_epoch_to_ns)
+            .or(self.timestamp)
+            .or_else(|| self.created_at.as_deref().and_then(parse_rfc3339_to_ns))
     }
 
     pub fn reject_detail(&self) -> String {
@@ -188,21 +246,48 @@ pub enum PredictWsFrame {
     Ignored,
 }
 
+/// Redact any echoed JWT / Bearer tokens in WS error strings and truncate.
+fn sanitize_ws_error(raw: &str) -> String {
+    let mut out = raw.to_owned();
+    for prefix in ["predictWalletEvents/", "Bearer ", "bearer "] {
+        let mut cursor = 0;
+        while let Some(rel) = out[cursor..].find(prefix) {
+            let start = cursor + rel + prefix.len();
+            if out[start..].starts_with("[REDACTED]") {
+                cursor = start + "[REDACTED]".len();
+                continue;
+            }
+            let end = out[start..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']' | ')')
+                })
+                .map(|off| start + off)
+                .unwrap_or(out.len());
+            out.replace_range(start..end, "[REDACTED]");
+            cursor = start + "[REDACTED]".len();
+        }
+    }
+    truncate_error_body(&out)
+}
+
 /// Parse a raw Predict private WS text frame with zero `serde_json::Value`.
 pub fn parse_ws_frame(text: &str) -> Result<PredictWsFrame, String> {
     let env: RawWsEnvelope<'_> =
         serde_json::from_str(text).map_err(|e| format!("malformed Predict WS JSON: {e}"))?;
     match env.msg_type {
         Some("R") => {
-            let error = env.error.and_then(|raw| {
-                if let Ok(s) = serde_json::from_str::<String>(raw.get()) {
-                    Some(s)
-                } else if let Ok(obj) = serde_json::from_str::<RawWsError>(raw.get()) {
-                    obj.message.or(obj.code)
-                } else {
-                    Some(raw.get().to_owned())
-                }
-            });
+            let error = env
+                .error
+                .and_then(|raw| {
+                    if let Ok(s) = serde_json::from_str::<String>(raw.get()) {
+                        Some(s)
+                    } else if let Ok(obj) = serde_json::from_str::<RawWsError>(raw.get()) {
+                        obj.message.or(obj.code)
+                    } else {
+                        Some(raw.get().to_owned())
+                    }
+                })
+                .map(|msg| sanitize_ws_error(&msg));
             Ok(PredictWsFrame::SubscribeResponse {
                 request_id: env.request_id,
                 success: env.success.unwrap_or(false),
@@ -220,7 +305,19 @@ pub fn parse_ws_frame(text: &str) -> Result<PredictWsFrame, String> {
             }
             // Official Predict reconnect notice uses topic `"system"` with
             // `data: { "event": "reconnect", ... }`.
-            Some("system") | Some("system.reconnect") => Ok(PredictWsFrame::SystemReconnect),
+            Some("system") => {
+                let Some(raw) = env.data else {
+                    return Ok(PredictWsFrame::Ignored);
+                };
+                let parsed: SystemEventData<'_> = serde_json::from_str(raw.get())
+                    .map_err(|e| format!("invalid Predict system event data: {e}"))?;
+                if parsed.event == Some("reconnect") {
+                    Ok(PredictWsFrame::SystemReconnect)
+                } else {
+                    Ok(PredictWsFrame::Ignored)
+                }
+            }
+            Some("system.reconnect") => Ok(PredictWsFrame::SystemReconnect),
             Some(topic) if topic.starts_with("predictWalletEvents/") => {
                 let raw = env
                     .data
@@ -233,27 +330,4 @@ pub fn parse_ws_frame(text: &str) -> Result<PredictWsFrame, String> {
         },
         _ => Ok(PredictWsFrame::Ignored),
     }
-}
-
-pub(super) fn normalize_epoch_to_ns(raw: i64) -> Option<Timestamp> {
-    let v = u64::try_from(raw).ok()?;
-    if v == 0 {
-        return None;
-    }
-    if v >= 1_000_000_000_000_000_000 {
-        Some(v)
-    } else if v >= 1_000_000_000_000_000 {
-        v.checked_mul(1_000)
-    } else if v >= 1_000_000_000_000 {
-        v.checked_mul(1_000_000)
-    } else {
-        v.checked_mul(1_000_000_000)
-    }
-}
-
-pub(super) fn parse_rfc3339_to_ns(raw: &str) -> Option<Timestamp> {
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .and_then(|dt| dt.timestamp_nanos_opt())
-        .and_then(|ns| u64::try_from(ns).ok())
 }

@@ -132,6 +132,7 @@ pub struct BalanceReader {
     rpc: Option<JsonRpc>,
     source: BalanceSource,
     owner: String,
+    predict_client: Option<std::sync::Mutex<crate::predict::PredictBalanceClient>>,
 }
 
 type Result<T> = std::result::Result<T, EvmError>;
@@ -177,7 +178,18 @@ impl BalanceReader {
         let rpc = rpc_url
             .map(|url| JsonRpc::new(url, Some(Duration::from_secs(5))))
             .transpose()?;
-        Ok(Self { rpc, source, owner })
+        let predict_client = match &source {
+            BalanceSource::Predict(params) => Some(std::sync::Mutex::new(
+                crate::predict::PredictBalanceClient::new(params).map_err(EvmError::new)?,
+            )),
+            _ => None,
+        };
+        Ok(Self {
+            rpc,
+            source,
+            owner,
+            predict_client,
+        })
     }
 
     pub fn read(&self) -> Result<Vec<WalletBalance>> {
@@ -191,9 +203,14 @@ impl BalanceReader {
             BalanceSource::Polymarket(params) => {
                 crate::polymarket::read_polymarket_wallet_balances(params).map_err(EvmError::new)
             }
-            BalanceSource::Predict(params) => {
-                crate::predict::read_predict_wallet_balances(params).map_err(EvmError::new)
-            }
+            BalanceSource::Predict(params) => match &self.predict_client {
+                Some(client) => client
+                    .lock()
+                    .map_err(|_| EvmError::new("Predict balance client lock poisoned"))?
+                    .read()
+                    .map_err(EvmError::new),
+                None => crate::predict::read_predict_wallet_balances(params).map_err(EvmError::new),
+            },
             BalanceSource::Qfex(params) => {
                 crate::qfex::rest::read_wallet_balances_blocking(params)
             }

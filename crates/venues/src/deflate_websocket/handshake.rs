@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
+use zeroize::Zeroizing;
 use tokio_tungstenite::tungstenite::{
     Error as WsError,
     error::{ProtocolError, UrlError},
@@ -315,7 +316,7 @@ where
     rand::rng().fill_bytes(&mut key_bytes);
     let ws_key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
 
-    let mut req = format!(
+    let mut req = Zeroizing::new(format!(
         "GET {path_and_query} HTTP/1.1\r\n\
          Host: {host_header}\r\n\
          Upgrade: websocket\r\n\
@@ -323,7 +324,7 @@ where
          Sec-WebSocket-Key: {ws_key}\r\n\
          Sec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Extensions: permessage-deflate\r\n"
-    );
+    ));
     for (name, value) in extra_headers {
         req.push_str(name);
         req.push_str(": ");

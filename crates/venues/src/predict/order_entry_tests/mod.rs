@@ -2,6 +2,7 @@
 //! running against an in-process fake HTTP + RFC 7692 `permessage-deflate` WS
 //! server.
 
+mod edge_cases;
 mod harness;
 
 use crate::live_session::RecoveryLimits;
@@ -440,26 +441,40 @@ fn unknown_fill_and_balance_drift_trigger_fatal_and_cancel_open_orders() {
 
 #[test]
 fn reactive_401_and_proactive_jwt_renewal_and_wallet_balances() {
+    // 1. Reactive 401 on REST MUST immediately trigger WS re-subscribe with the
+    //    new JWT generation WITHOUT relying on a short proactive timer mask!
     let server = FakePredictServer::start(FakePredictState::default());
     let mut cfg = server.config();
-    cfg.jwt_ttl_override = Some(Duration::from_secs(60));
-    cfg.jwt_renew_after_override = Some(Duration::from_millis(250));
+    cfg.jwt_ttl_override = Some(Duration::from_secs(3600));
+    cfg.jwt_renew_after_override = Some(Duration::from_secs(3600));
     let (mut venue, _) = connect_predict_live_venue_with_limits(cfg, fast_limits()).unwrap();
 
-    // 1. Force 401 once on POST /v2/orders -> transparently re-authenticates and succeeds.
     server.state.lock().unwrap().force_401_once = true;
     venue
         .submit(submit_req("jwt-1", Side::Buy, 0.45, 5.0, OrderType::Limit, false))
         .unwrap();
     let ev = wait_for_events(&mut venue, 1);
     assert!(matches!(&ev[0], OrderEvent::Accepted { .. }));
-    assert!(server.state.lock().unwrap().auth_count >= 2);
+    assert_eq!(server.state.lock().unwrap().auth_count, 2);
 
-    // 2. Proactive JWT renewal timer refreshes token and re-subscribes private WS.
+    // WS reconnects immediately because rest.jwt_generation() != ws_jwt_generation.
     wait_for_ws_connections(&server, &mut venue, 2);
     let topics = server.state.lock().unwrap().ws_sub_topics.clone();
     assert!(topics.len() >= 2);
     assert_ne!(topics[0], topics[topics.len() - 1]);
+    drop(venue);
+
+    // 2. Separate proactive JWT renewal timer test (no 401) refreshes and re-subscribes WS.
+    let server2 = FakePredictServer::start(FakePredictState::default());
+    let mut cfg2 = server2.config();
+    cfg2.jwt_ttl_override = Some(Duration::from_secs(60));
+    cfg2.jwt_renew_after_override = Some(Duration::from_millis(200));
+    let (mut venue2, _) = connect_predict_live_venue_with_limits(cfg2, fast_limits()).unwrap();
+    wait_for_ws_connections(&server2, &mut venue2, 2);
+    let topics2 = server2.state.lock().unwrap().ws_sub_topics.clone();
+    assert!(topics2.len() >= 2);
+    assert_ne!(topics2[0], topics2[topics2.len() - 1]);
+    drop(venue2);
 
     // 3. Wallet balances return outcome shares at index 0 and optional USDT at index 1.
     let balances = read_predict_wallet_balances(&PredictBalanceParams {
@@ -552,14 +567,14 @@ fn testnet_omits_api_key_predict_account_signs_and_pending_noop_cancels_work() {
 #[test]
 fn order_manager_e2e_ws_to_rest_dedup_async_reject_and_missed_failed_settlement() {
     use monte_actors::OrderIntent;
-    use monte_core::{ActorId, InstrumentId, StrategyId};
+    use monte_core::{ActorId, StrategyId};
     use monte_execution::{OrderManager, OrderRequest, OrderStatus};
 
     let server = FakePredictServer::start(FakePredictState::default());
     let (mut venue, _) =
         connect_predict_live_venue_with_limits(server.config(), fast_limits()).unwrap();
 
-    let instrument = InstrumentId::from("PREDICT.BTC-UPDOWN-5M-1797694200_UP_F5EC945B");
+    let instrument = harness::test_instrument();
     let actor = ActorId::from("quoter-1");
     let mut om = OrderManager::new(StrategyId::from("strat-1"));
 

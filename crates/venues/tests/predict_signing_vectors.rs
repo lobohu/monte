@@ -75,6 +75,10 @@ fn predict_v2_signing_matches_official_sdk_byte_for_byte() {
     let mut saw_neg_risk = false;
     let mut saw_yield = false;
     let mut saw_both = false;
+    let mut saw_combos = std::collections::BTreeSet::new();
+    let mut saw_max_salt = false;
+    let mut saw_min_ioc_sell = false;
+    let mut saw_6dec_price = false;
 
     for v in &file.order_vectors {
         let network = network_from_chain_id(v.chain_id);
@@ -143,9 +147,32 @@ fn predict_v2_signing_matches_official_sdk_byte_for_byte() {
             (false, true) => saw_yield = true,
             (true, true) => saw_both = true,
         }
+        saw_combos.insert((v.chain_id, v.wallet_type.clone(), v.side));
+        if order.salt == ((1u128 << 63) - 1) {
+            saw_max_salt = true;
+        }
+        if side == PredictOrderSide::Sell && order.maker_amount == 10_000_000_000_000_000 {
+            saw_min_ioc_sell = true;
+        }
+        if v.name.contains("6dec_precision") {
+            saw_6dec_price = true;
+        }
     }
 
     assert!(saw_std && saw_neg_risk && saw_yield && saw_both);
+    assert!(saw_max_salt, "missing salt = 2^63 - 1 boundary vector");
+    assert!(saw_min_ioc_sell, "missing 0.01 IOC Sell boundary vector");
+    assert!(saw_6dec_price, "missing 6-decimal precision vector");
+    for chain_id in [56u64, 97u64] {
+        for wallet in ["eoa", "predict_account"] {
+            for side in [0u8, 1u8] {
+                assert!(
+                    saw_combos.contains(&(chain_id, wallet.to_owned(), side)),
+                    "missing signing vector combo chain={chain_id} wallet={wallet} side={side}"
+                );
+            }
+        }
+    }
 
     for v in &file.auth_vectors {
         let network = network_from_chain_id(v.chain_id);
@@ -170,4 +197,31 @@ fn predict_v2_signing_matches_official_sdk_byte_for_byte() {
             sig_hex
         );
     }
+
+    // sign_order must reject an unsigned order whose maker disagrees with signer.
+    let signer = PredictSigner::new(
+        &file.private_key,
+        PredictNetwork::Mainnet,
+        PredictWalletType::Eoa,
+        None,
+    )
+    .unwrap();
+    let wrong_maker_order = UnsignedPredictOrder {
+        salt: 1,
+        maker: parse_address(&file.predict_account_address).unwrap(),
+        position_id: parse_u256_decimal("1000000000000000000").unwrap(),
+        maker_amount: 1_000_000_000_000_000_000,
+        taker_amount: 2_000_000_000_000_000_000,
+        side: PredictOrderSide::Buy,
+        expiration: 1_800_000_000,
+        builder: [0u8; 32],
+    };
+    let err = signer
+        .sign_order(
+            &wrong_maker_order,
+            "1000000000000000000",
+            "0x0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap_err();
+    assert!(err.contains("does not match signer maker"), "{err}");
 }

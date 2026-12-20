@@ -127,6 +127,7 @@ pub fn build_predict_live_venue(
         ws_url_override: None,
         jwt_ttl_override: None,
         jwt_renew_after_override: None,
+        ws_silence_timeout_override: None,
     })
     .map_err(|err| venue_error(err.to_string()))?;
 
@@ -139,4 +140,76 @@ pub fn build_predict_live_venue(
 
 fn venue_error(message: String) -> RuntimeBuildError {
     RuntimeBuildError::Venue(format!("Predict: {message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monte_core::InstrumentId;
+
+    const TEST_PK: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    const TEST_EOA_LOWER: &str = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266";
+    const TEST_SMART_WALLET: &str = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+
+    fn sample_venue() -> PredictVenueConfig {
+        PredictVenueConfig {
+            instrument: Some(InstrumentId::from("PREDICT.TEST_UP_12345678")),
+            market_id: Some(5330286),
+            tick_size: Some(0.01),
+            network: Some(PredictNetworkConfig::Mainnet),
+            wallet_type: Some(PredictWalletTypeConfig::Eoa),
+            api_key_env: Some("PREDICT_UNIT_TEST_API_KEY".to_owned()),
+            private_key_env: Some("PREDICT_UNIT_TEST_PRIV_KEY".to_owned()),
+            shutdown_grace_secs: Some(12),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn helpers_map_network_wallet_type_grace_and_venue_config() {
+        let mut v = sample_venue();
+        assert_eq!(predict_network(&v), PredictNetwork::Mainnet);
+        assert_eq!(predict_wallet_type(&v), PredictWalletType::Eoa);
+        assert_eq!(predict_shutdown_grace(&v), Duration::from_secs(12));
+
+        v.network = Some(PredictNetworkConfig::Testnet);
+        v.wallet_type = Some(PredictWalletTypeConfig::PredictAccount);
+        assert_eq!(predict_network(&v), PredictNetwork::Testnet);
+        assert_eq!(predict_wallet_type(&v), PredictWalletType::PredictAccount);
+
+        let wrapped = VenueConfig::Predict(v);
+        assert!(predict_venue_config(&wrapped).is_ok());
+        let wrong = VenueConfig::Qfex(Default::default());
+        assert!(matches!(
+            predict_venue_config(&wrong),
+            Err(RuntimeBuildError::UnsupportedVenue(_))
+        ));
+    }
+
+    #[test]
+    fn predict_api_key_omits_on_testnet_and_reads_on_mainnet() {
+        let mut v = sample_venue();
+        v.network = Some(PredictNetworkConfig::Testnet);
+        v.api_key_env = Some("PREDICT_NONEXISTENT_TESTNET_API_KEY_ENV".to_owned());
+        assert!(predict_api_key(&v).unwrap().is_none());
+
+        v.network = Some(PredictNetworkConfig::Mainnet);
+        v.api_key_env = Some("PREDICT_UNIT_TEST_MAINNET_API_KEY".to_owned());
+        unsafe { std::env::set_var("PREDICT_UNIT_TEST_MAINNET_API_KEY", "  pk-live-123  ") };
+        let key = predict_api_key(&v).unwrap().expect("mainnet API key");
+        assert_eq!(key.as_str(), "pk-live-123");
+    }
+
+    #[test]
+    fn predict_account_address_resolves_eoa_or_smart_wallet() {
+        unsafe { std::env::set_var("PREDICT_UNIT_TEST_SIGNER_PK", TEST_PK) };
+        let mut v = sample_venue();
+        let eoa = predict_account_address(&v, "PREDICT_UNIT_TEST_SIGNER_PK").unwrap();
+        assert_eq!(eoa, TEST_EOA_LOWER);
+
+        v.wallet_type = Some(PredictWalletTypeConfig::PredictAccount);
+        v.predict_account_address = Some(TEST_SMART_WALLET.to_owned());
+        let sw = predict_account_address(&v, "PREDICT_UNIT_TEST_SIGNER_PK").unwrap();
+        assert_eq!(sw, TEST_SMART_WALLET.to_ascii_lowercase());
+    }
 }

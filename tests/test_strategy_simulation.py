@@ -2366,7 +2366,7 @@ class StrategySimulationTests(unittest.TestCase):
         full orderbook snapshots over RFC 7692 permessage-deflate WS without a
         standalone trade feed. A post-only cancel-then-submit Quoter over 73 s
         of 2026-12-19 live data produces 19 passive fills (95.0 shares at 0 bps
-        maker fee) and exercises recorded size/notional rules and post-only
+        maker fee) and exercises cancel-then-submit quoting and post-only
         rejections.
         """
         fixture = self.FIXTURES / "simulations" / "predict_btcupdown5m_up_2026-12-19"
@@ -2402,6 +2402,77 @@ class StrategySimulationTests(unittest.TestCase):
                     (fixture / name).read_text(encoding="utf-8"),
                     f"Predict simulation fixture mismatch in {name}",
                 )
+
+    def test_predict_size_rules_enforce_min_quantity_lot_grid_and_sell_flattening(
+        self,
+    ) -> None:
+        """Predict recorded size rules enforce 0.01-share lot quantization and
+        the 1.0-share minimum quantity, while leaving min_notional unset so
+        low-price Sell inventory flattening (< 1.0 USDT notional) is never
+        blocked.
+        """
+        fixture = self.FIXTURES / "simulations" / "predict_btcupdown5m_up_2026-12-19"
+        base_strategy = json.loads(
+            (fixture / "strategy.json").read_text(encoding="utf-8")
+        )
+        base_spec = json.loads(
+            (fixture / "simulation.json").read_text(encoding="utf-8")
+        )
+        instrument = "PREDICT.BTC-UPDOWN-5M-1797694200_UP_F5EC945B"
+
+        def run_with_quantity(
+            quantity: float, *, expect_ok: bool = True
+        ) -> tuple[int, str, dict | None, list[dict[str, str]]]:
+            strat = json.loads(json.dumps(base_strategy))
+            strat["actors"][0]["quantity"] = quantity
+            spec = json.loads(json.dumps(base_spec))
+            with TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                (tmp / "strategy.json").write_text(
+                    json.dumps(strat), encoding="utf-8"
+                )
+                spec["market_data_root"] = str(self.FIXTURES / "market_data")
+                spec["output"] = {
+                    "actions_csv": str(tmp / "actions.csv"),
+                    "responses_csv": str(tmp / "responses.csv"),
+                    "fills_csv": str(tmp / "fills.csv"),
+                    "states_csv": str(tmp / "states.csv"),
+                }
+                spec_path = tmp / "simulation.json"
+                spec_path.write_text(json.dumps(spec), encoding="utf-8")
+                res = run_strategy_simulation_binary(spec_path, self.REPO_ROOT)
+                if not expect_ok:
+                    return res.returncode, res.stderr, None, []
+                self.assertEqual(res.returncode, 0, res.stderr)
+                with (tmp / "actions.csv").open(encoding="utf-8") as f:
+                    actions = list(csv.DictReader(f))
+                return res.returncode, res.stderr, json.loads(res.stdout), actions
+
+        # 1. Quantity 0.99 (< 1.0-share Predict minimum) is rejected by Predict recorded size rules.
+        rc_sub, stderr_sub, _, _ = run_with_quantity(0.99, expect_ok=False)
+        self.assertNotEqual(rc_sub, 0)
+        self.assertIn("minimum order quantity of 1", stderr_sub)
+
+        # 2. Off-grid quantity 1.234 is rejected by Predict's 0.01-share lot grid.
+        rc_grid, stderr_grid, _, _ = run_with_quantity(1.234, expect_ok=False)
+        self.assertNotEqual(rc_grid, 0)
+        self.assertIn("size units of 0.01", stderr_grid)
+
+        # 3. On-grid quantity 1.23 (>= 1.0 share) executes sells even when
+        #    notional (~1.23 * 0.45 = 0.55 USDT) < 1.0 USDT.
+        _, _, summary_lot, actions_lot = run_with_quantity(1.23)
+        assert summary_lot is not None
+        submits_lot = [a for a in actions_lot if a["action_type"] == "submit"]
+        self.assertGreater(len(submits_lot), 0)
+        for row in submits_lot:
+            self.assertAlmostEqual(float(row["quantity"]), 1.23, places=6)
+        sell_submits = [r for r in submits_lot if r["side"] == "sell"]
+        self.assertGreater(len(sell_submits), 0)
+        self.assertTrue(
+            any(float(r["price"]) * float(r["quantity"]) < 1.0 for r in sell_submits),
+            "expected at least one low-notional (< 1.0 USDT) Predict sell submit",
+        )
+        self.assertGreater(summary_lot["instr_stats"][instrument]["num_fills"], 0)
 
     def test_qfex_aaplusdp_simulation_matches_fixtures(self) -> None:
         """QFEX.AAPLUSDP, a level venue sending full 20-level snapshots every

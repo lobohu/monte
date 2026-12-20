@@ -530,3 +530,63 @@ fn two_bitget_venues_on_one_account_are_refused_before_either_changes_anything()
     refuse_shared_signers(&config).unwrap();
     assert_eq!(*requests.lock().unwrap(), reads);
 }
+
+#[test]
+fn two_predict_venues_refuse_shared_signer_or_api_key_and_allow_distinct_or_testnet() {
+    use serde_json::json;
+
+    const PK_A: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    const PK_B: &str = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+    unsafe {
+        std::env::set_var("PREDICT_MV_PK_A", PK_A);
+        std::env::set_var("PREDICT_MV_PK_B", PK_B);
+        std::env::set_var("PREDICT_MV_PK_A_DUP", PK_A);
+        std::env::set_var("PREDICT_MV_API_A", "predict-api-key-alpha");
+        std::env::set_var("PREDICT_MV_API_B", "predict-api-key-beta");
+        std::env::set_var("PREDICT_MV_API_A_DUP", "predict-api-key-alpha");
+    }
+
+    let make_config = |v0: serde_json::Value, v1: serde_json::Value| {
+        let json = two_venue_config_json()
+            .replace(KURU2, "PREDICT.BTC_UP_11111111")
+            .replace(CRYSTAL, "PREDICT.ETH_UP_22222222")
+            .replace(r#""modify""#, r#""cancel_then_submit""#);
+        let mut cfg: serde_json::Value = serde_json::from_str(&json).unwrap();
+        cfg["venues"] = json!([v0, v1]);
+        RuntimeConfig::from_json(&cfg.to_string()).unwrap()
+    };
+
+    let ok_cfg = make_config(
+        json!({"type": "Predict", "instrument": "PREDICT.BTC_UP_11111111", "market_id": 1001,
+               "tick_size": 0.01, "private_key_env": "PREDICT_MV_PK_A", "api_key_env": "PREDICT_MV_API_A"}),
+        json!({"type": "Predict", "instrument": "PREDICT.ETH_UP_22222222", "market_id": 1002,
+               "tick_size": 0.01, "private_key_env": "PREDICT_MV_PK_B", "api_key_env": "PREDICT_MV_API_B"}),
+    );
+    refuse_shared_signers(&ok_cfg).unwrap();
+
+    let shared_api = make_config(
+        json!({"type": "Predict", "instrument": "PREDICT.BTC_UP_11111111", "market_id": 1001,
+               "tick_size": 0.01, "private_key_env": "PREDICT_MV_PK_A", "api_key_env": "PREDICT_MV_API_A"}),
+        json!({"type": "Predict", "instrument": "PREDICT.ETH_UP_22222222", "market_id": 1002,
+               "tick_size": 0.01, "private_key_env": "PREDICT_MV_PK_B", "api_key_env": "PREDICT_MV_API_A_DUP"}),
+    );
+    let err = refuse_shared_signers(&shared_api).unwrap_err().to_string();
+    assert!(err.contains("PREDICT_MV_API_A") && err.contains("PREDICT_MV_API_A_DUP"), "{err}");
+
+    let shared_pk = make_config(
+        json!({"type": "Predict", "instrument": "PREDICT.BTC_UP_11111111", "market_id": 1001,
+               "tick_size": 0.01, "private_key_env": "PREDICT_MV_PK_A", "api_key_env": "PREDICT_MV_API_A"}),
+        json!({"type": "Predict", "instrument": "PREDICT.ETH_UP_22222222", "market_id": 1002,
+               "tick_size": 0.01, "private_key_env": "PREDICT_MV_PK_A_DUP", "api_key_env": "PREDICT_MV_API_B"}),
+    );
+    let err = refuse_shared_signers(&shared_pk).unwrap_err().to_string();
+    assert!(err.contains("sign with the same key"), "{err}");
+
+    let testnet_cfg = make_config(
+        json!({"type": "Predict", "instrument": "PREDICT.BTC_UP_11111111", "market_id": 1001,
+               "tick_size": 0.01, "network": "testnet", "private_key_env": "PREDICT_MV_PK_A"}),
+        json!({"type": "Predict", "instrument": "PREDICT.ETH_UP_22222222", "market_id": 1002,
+               "tick_size": 0.01, "network": "testnet", "private_key_env": "PREDICT_MV_PK_B"}),
+    );
+    refuse_shared_signers(&testnet_cfg).unwrap();
+}

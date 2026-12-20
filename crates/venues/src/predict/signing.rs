@@ -467,6 +467,13 @@ impl PredictSigner {
         position_id_str: &str,
         builder_hex: &str,
     ) -> Result<SignedPredictOrder, String> {
+        if order.maker != self.maker_address() {
+            return Err(format!(
+                "unsigned Predict order maker {} does not match signer maker {}",
+                encode_hex_prefixed(&order.maker),
+                self.maker_checksum
+            ));
+        }
         let order_hash = self.hash_order(order);
         let signature = self.sign_order_hash(&order_hash)?;
         let order_hash_hex = encode_hex_prefixed(&order_hash);

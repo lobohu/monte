@@ -1,6 +1,7 @@
 //! Order, fill, and two-step settlement state machine for Predict.fun
 //! (`PREDICT` protocol V2).
 
+mod reconcile;
 mod ws;
 
 pub use ws::{
@@ -9,49 +10,53 @@ pub use ws::{
 };
 
 use super::rest::{
-    CreateOrderResponse, RemoveOrdersResponse, RestActivity, RestOrder, classify_submit_reject,
+    CreateOrderResponse, RemoveOrdersResponse, RestActivity, RestOrder, activity_dedup_keys,
+    classify_submit_reject,
 };
-use super::units::{parse_wei_u128, wei_to_f64};
+use super::units::{WEI_SCALE, mul_div_round_u128, parse_wei_u128};
 use crate::worker::{VenueEvent, now_timestamp_ns};
 use monte_core::{InternalOrderId, Side, Timestamp, VenueOrderId};
-use monte_execution::{ExecutionError, FillLiquidity, OrderEvent, RejectReason};
+use monte_execution::{ExecutionError, OrderEvent, RejectReason};
 use std::collections::{HashMap, HashSet};
-use ws::{normalize_epoch_to_ns, parse_rfc3339_to_ns};
 
-const FILL_EPSILON: f64 = 1e-9;
+pub(super) const FILL_EPSILON: f64 = 1e-9;
+/// Tolerance for cross-channel price_wei matching (1e-9 USDT, absorbing
+/// integer division rounding while distinguishing all 1e-6 Predict price ticks).
+pub(super) const PRICE_WEI_MATCH_TOLERANCE: u128 = 1_000_000_000;
 
 #[derive(Clone, Debug)]
-struct TrackedOrder {
-    internal_id: InternalOrderId,
-    order_hash_lower: String,
-    venue_order_id: Option<String>,
-    side: Side,
-    limit_price: f64,
-    quantity: f64,
-    filled_qty: f64,
-    accepted: bool,
-    cancel_requested: bool,
-    closed: bool,
-    pending_settlements: HashSet<String>,
-    /// WS fills received via `settlementId` without a `transactionHash` (official
-    /// Predict WS omits `transactionHash`, whereas REST `GET /v2/account/activity`
-    /// omits `settlementId` and sends `transactionHash`). Stored as
-    /// `(shares_wei, price_wei)` so reconnect reconciliation links and deduplicates
-    /// cross-channel fills cleanly even for repeated identical partial fills.
-    unlinked_ws_fills: Vec<(u128, u128)>,
+pub(super) struct TrackedOrder {
+    pub(super) internal_id: InternalOrderId,
+    pub(super) order_hash_lower: String,
+    pub(super) venue_order_id: Option<String>,
+    pub(super) side: Side,
+    pub(super) limit_price: f64,
+    pub(super) quantity: f64,
+    pub(super) filled_qty: f64,
+    pub(super) accepted: bool,
+    pub(super) rejected: bool,
+    pub(super) cancel_requested: bool,
+    pub(super) closed: bool,
+    pub(super) pending_settlements: HashSet<String>,
+    /// WS fills received via `settlementId` without a `transactionHash`.
+    pub(super) unlinked_ws_fills: Vec<(u128, u128)>,
+    /// REST `MATCH_SUCCESS` fills received without a `settlementId`
+    /// `(shares_wei, price_wei, has_tx_hash)`, enabling reverse REST→WS
+    /// cross-channel deduplication.
+    pub(super) unlinked_rest_fills: Vec<(u128, u128, bool)>,
 }
 
 /// Stateful order, fill, and two-step settlement tracker for one Predict market.
 #[derive(Debug)]
 pub struct PredictOrderTracker {
-    market_id: u64,
-    orders: HashMap<InternalOrderId, TrackedOrder>,
-    by_hash: HashMap<String, InternalOrderId>,
-    by_venue_id: HashMap<String, InternalOrderId>,
-    seen_settlement_fills: HashSet<String>,
-    seen_tx_fills: HashSet<String>,
-    historical_activity_keys: HashSet<String>,
-    session_net_fill_qty: f64,
+    pub(super) market_id: u64,
+    pub(super) orders: HashMap<InternalOrderId, TrackedOrder>,
+    pub(super) by_hash: HashMap<String, InternalOrderId>,
+    pub(super) by_venue_id: HashMap<String, InternalOrderId>,
+    pub(super) seen_settlement_fills: HashSet<String>,
+    pub(super) seen_tx_fills: HashSet<String>,
+    pub(super) historical_activity_keys: HashSet<String>,
+    pub(super) session_net_fill_qty: f64,
 }
 
 impl PredictOrderTracker {
@@ -72,8 +77,22 @@ impl PredictOrderTracker {
         self.session_net_fill_qty
     }
 
+    pub fn historical_activity_keys(&self) -> &HashSet<String> {
+        &self.historical_activity_keys
+    }
+
     pub fn has_open_orders(&self) -> bool {
         self.orders.values().any(|o| !o.closed)
+    }
+
+    pub fn is_accepted(&self, internal_id: &InternalOrderId) -> bool {
+        self.orders.get(internal_id).is_some_and(|o| o.accepted)
+    }
+
+    pub fn is_confirmed_fully_filled(&self, internal_id: &InternalOrderId) -> bool {
+        self.orders
+            .get(internal_id)
+            .is_some_and(|o| o.filled_qty + FILL_EPSILON >= o.quantity)
     }
 
     pub fn has_pending_settlements(&self) -> bool {
@@ -131,10 +150,12 @@ impl PredictOrderTracker {
                 quantity,
                 filled_qty: 0.0,
                 accepted: false,
+                rejected: false,
                 cancel_requested: false,
                 closed: false,
                 pending_settlements: HashSet::new(),
                 unlinked_ws_fills: Vec::new(),
+                unlinked_rest_fills: Vec::new(),
             },
         );
     }
@@ -148,12 +169,20 @@ impl PredictOrderTracker {
         let Some(order) = self.orders.get_mut(internal_id) else {
             return Vec::new();
         };
-        let venue_id = resp
+        // Only record a real venue orderId in `venue_order_id` / `by_venue_id`;
+        // never pollute `venue_order_id` with `order_hash` so cancels fall back
+        // to `POST /v2/orders/remove-by-hash` when `orderId` was omitted.
+        let display_venue_id = if let Some(vid) = resp
             .resolved_order_id()
-            .map(str::to_owned)
-            .unwrap_or_else(|| order.order_hash_lower.clone());
-        order.venue_order_id = Some(venue_id.clone());
-        self.by_venue_id.insert(venue_id.clone(), internal_id.clone());
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            order.venue_order_id = Some(vid.to_owned());
+            self.by_venue_id.insert(vid.to_owned(), internal_id.clone());
+            vid.to_owned()
+        } else {
+            order.order_hash_lower.clone()
+        };
 
         let mut out = Vec::new();
         if !order.accepted && !order.closed {
@@ -161,7 +190,7 @@ impl PredictOrderTracker {
             out.push(VenueEvent::local(OrderEvent::Accepted {
                 timestamp: observed_ts,
                 internal_order_id: internal_id.clone(),
-                venue_order_id: VenueOrderId::from(venue_id),
+                venue_order_id: VenueOrderId::from(display_venue_id),
                 transaction_hash: None,
             }));
         }
@@ -195,6 +224,7 @@ impl PredictOrderTracker {
         if order.accepted || order.closed {
             return Vec::new();
         }
+        order.rejected = true;
         order.closed = true;
         vec![VenueEvent::local(OrderEvent::Rejected {
             timestamp: observed_ts,
@@ -239,6 +269,17 @@ impl PredictOrderTracker {
         resp: &RemoveOrdersResponse,
         observed_ts: Timestamp,
     ) -> Vec<VenueEvent> {
+        self.on_cancel_response_with_snapshot(internal_id, key, resp, None, observed_ts)
+    }
+
+    pub fn on_cancel_response_with_snapshot(
+        &mut self,
+        internal_id: &InternalOrderId,
+        key: &str,
+        resp: &RemoveOrdersResponse,
+        noop_snapshot: Option<&RestOrder>,
+        observed_ts: Timestamp,
+    ) -> Vec<VenueEvent> {
         let key_lower = key.to_ascii_lowercase();
         let in_list = |items: &[String]| {
             items
@@ -265,9 +306,11 @@ impl PredictOrderTracker {
         }
         if in_list(&resp.noop) {
             order.cancel_requested = false;
-            let reason = if order.filled_qty + FILL_EPSILON >= order.quantity
-                || !order.pending_settlements.is_empty()
-            {
+            // Only emit OrderAlreadyFilled when full fill is confirmed (never
+            // merely because an unconfirmed pending_settlement exists).
+            let confirmed_filled = order.filled_qty + FILL_EPSILON >= order.quantity
+                || noop_snapshot.is_some_and(RestOrder::is_filled);
+            let reason = if confirmed_filled {
                 RejectReason::OrderAlreadyFilled
             } else {
                 RejectReason::OrderNotLive("order already inactive (noop)".to_owned())
@@ -281,7 +324,11 @@ impl PredictOrderTracker {
         }
         order.cancel_requested = false;
         let reason = if in_list(&resp.rejected) {
-            RejectReason::OrderNotLive("order removal temporarily rejected".to_owned())
+            // `rejected` indicates a live order temporarily locked by Predict's
+            // speed bump (`removalLockedUntil`), NOT an inactive order.
+            RejectReason::VenueError(
+                "order removal temporarily rejected (removalLocked)".to_owned(),
+            )
         } else {
             RejectReason::VenueError("order omitted from remove response".to_owned())
         };
@@ -363,6 +410,7 @@ impl PredictOrderTracker {
                         transaction_hash: None,
                     }
                 } else {
+                    order.rejected = true;
                     let reason = classify_submit_reject(None, &ev.reject_detail());
                     OrderEvent::Rejected {
                         timestamp: ts,
@@ -463,6 +511,42 @@ impl PredictOrderTracker {
                         "Predict orderTransactionSuccess {settle_key} missing exact wei fill payload"
                     ))
                 })?;
+
+                // Symmetric REST→WS reverse dedup: if REST `MATCH_SUCCESS`
+                // already applied this fill without a `settlementId`, link and
+                // drop the late WS duplicate.
+                if let Some(shares_raw) = fill.executed_size_wei.as_deref()
+                    && let Ok(shares_wei) = parse_wei_u128(shares_raw)
+                {
+                    let price_wei_opt = derive_price_wei_opt(
+                        fill.executed_price_wei.as_deref(),
+                        fill.executed_value_wei.as_deref(),
+                        shares_wei,
+                    );
+                    let ws_has_tx = scoped_tx.is_some();
+                    if let Some(order) = self.orders.get_mut(&internal_id)
+                        && let Some(idx) = order.unlinked_rest_fills.iter().position(
+                            |&(rec_shares, rec_price, rest_has_tx)| {
+                                (!ws_has_tx || !rest_has_tx)
+                                    && fills_match(
+                                        (rec_shares, rec_price),
+                                        shares_wei,
+                                        price_wei_opt,
+                                    )
+                            },
+                        )
+                    {
+                        order.unlinked_rest_fills.remove(idx);
+                        if let Some(k) = scoped_sid {
+                            self.seen_settlement_fills.insert(k);
+                        }
+                        if let Some(k) = scoped_tx {
+                            self.seen_tx_fills.insert(k);
+                        }
+                        return Ok(Vec::new());
+                    }
+                }
+
                 let (events, shares_wei, price_wei) = self.apply_confirmed_fill(
                     &internal_id,
                     settle_key,
@@ -491,217 +575,7 @@ impl PredictOrderTracker {
         }
     }
 
-    pub fn reconcile_activity(
-        &mut self,
-        act: &RestActivity,
-        observed_ts: Timestamp,
-    ) -> Result<Vec<VenueEvent>, ExecutionError> {
-        if !act.is_match_success() {
-            return Ok(Vec::new());
-        }
-        let hist_keys = activity_dedup_keys(act);
-        if hist_keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        if hist_keys
-            .iter()
-            .any(|k| self.historical_activity_keys.contains(k))
-        {
-            return Ok(Vec::new());
-        }
-
-        let resolved_id =
-            self.resolve_internal_id(act.order_hash.as_deref(), act.order_id.as_deref());
-        let Some(internal_id) = resolved_id else {
-            if act.market_id.is_none() || act.market_id == Some(self.market_id) {
-                return Err(ExecutionError::new(format!(
-                    "Predict recovery found unknown MATCH_SUCCESS fill (tx={:?}, orderHash={:?}, orderId={:?})",
-                    act.transaction_hash, act.order_hash, act.order_id
-                )));
-            }
-            return Ok(Vec::new());
-        };
-
-        let order_hash = self.orders[&internal_id].order_hash_lower.clone();
-        let raw_sid = normalized_opt(act.settlement_id.as_deref());
-        let raw_tx = normalized_lower_opt(act.transaction_hash.as_deref());
-        let fallback_id = normalized_opt(act.id.as_deref());
-
-        let scoped_sid = raw_sid.as_deref().map(|s| scoped_key(&order_hash, s));
-        let scoped_tx = raw_tx
-            .as_deref()
-            .or(fallback_id.as_deref())
-            .map(|t| scoped_key(&order_hash, t));
-
-        if scoped_sid
-            .as_ref()
-            .is_some_and(|k| self.seen_settlement_fills.contains(k))
-            || scoped_tx
-                .as_ref()
-                .is_some_and(|k| self.seen_tx_fills.contains(k))
-        {
-            if let Some(k) = scoped_sid {
-                self.seen_settlement_fills.insert(k);
-            }
-            if let Some(k) = scoped_tx {
-                self.seen_tx_fills.insert(k);
-            }
-            return Ok(Vec::new());
-        }
-
-        let shares_opt = act.resolved_shares_wei();
-        let price_opt = act.resolved_price_wei();
-        if scoped_sid.is_none()
-            && let Some(ref tx_key) = scoped_tx
-            && let Some(shares_raw) = shares_opt
-            && let Ok(shares_wei) = parse_wei_u128(shares_raw)
-        {
-            let price_wei_opt = price_opt.and_then(|p| parse_wei_u128(p).ok());
-            if let Some(order) = self.orders.get_mut(&internal_id)
-                && let Some(idx) = order.unlinked_ws_fills.iter().position(|&(sw, pw)| {
-                    sw == shares_wei && price_wei_opt.is_none_or(|p| p == pw)
-                })
-            {
-                order.unlinked_ws_fills.remove(idx);
-                self.seen_tx_fills.insert(tx_key.clone());
-                return Ok(Vec::new());
-            }
-        }
-
-        let fill_id = raw_sid
-            .clone()
-            .or_else(|| raw_tx.clone())
-            .or(fallback_id)
-            .unwrap_or_else(|| format!("fill-{}", now_timestamp_ns()));
-        if let Some(order) = self.orders.get_mut(&internal_id) {
-            order.pending_settlements.remove(&fill_id);
-        }
-
-        let is_maker = act.fill.as_ref().and_then(|f| f.is_maker);
-        let venue_ts = act
-            .timestamp_ms
-            .and_then(normalize_epoch_to_ns)
-            .or_else(|| act.created_at.as_deref().and_then(parse_rfc3339_to_ns));
-
-        let (events, _, _) = self.apply_confirmed_fill(
-            &internal_id,
-            fill_id,
-            shares_opt,
-            price_opt,
-            act.resolved_collateral_wei(),
-            is_maker,
-            act.role.as_deref(),
-            act.resolved_fee_wei(),
-            act.resolved_fee_type(),
-            act.transaction_hash.clone(),
-            venue_ts,
-            observed_ts,
-        )?;
-        if let Some(k) = scoped_sid {
-            self.seen_settlement_fills.insert(k);
-        }
-        if let Some(k) = scoped_tx {
-            self.seen_tx_fills.insert(k);
-        }
-        Ok(events)
-    }
-
-    pub fn reconcile_order_snapshot(
-        &mut self,
-        internal_id: &InternalOrderId,
-        snapshot: Option<&RestOrder>,
-        observed_ts: Timestamp,
-    ) -> Vec<VenueEvent> {
-        let Some(order) = self.orders.get_mut(internal_id) else {
-            return Vec::new();
-        };
-        if order.closed {
-            return Vec::new();
-        }
-        let Some(snap) = snapshot else {
-            order.closed = true;
-            let event = if !order.accepted {
-                OrderEvent::Rejected {
-                    timestamp: observed_ts,
-                    internal_order_id: internal_id.clone(),
-                    reason: RejectReason::NotSent(
-                        "order not found on Predict during recovery".to_owned(),
-                    ),
-                    transaction_hash: None,
-                }
-            } else if order.cancel_requested {
-                OrderEvent::CancelAccepted {
-                    timestamp: observed_ts,
-                    internal_order_id: internal_id.clone(),
-                    transaction_hash: None,
-                }
-            } else {
-                OrderEvent::Expired {
-                    timestamp: observed_ts,
-                    internal_order_id: internal_id.clone(),
-                    transaction_hash: None,
-                }
-            };
-            return vec![VenueEvent::local(event)];
-        };
-
-        let mut out = Vec::new();
-        if order.venue_order_id.is_none() {
-            order.venue_order_id = Some(snap.id.clone());
-            self.by_venue_id.insert(snap.id.clone(), internal_id.clone());
-        }
-        if !order.accepted {
-            order.accepted = true;
-            out.push(VenueEvent::local(OrderEvent::Accepted {
-                timestamp: observed_ts,
-                internal_order_id: internal_id.clone(),
-                venue_order_id: VenueOrderId::from(snap.id.clone()),
-                transaction_hash: None,
-            }));
-        }
-        if snap.is_open() {
-            return out;
-        }
-
-        // Wait for missing `MATCH_SUCCESS` activity before closing an order
-        // whose venue `amountFilled` / `FILLED` status exceeds our accounted fills.
-        let missing_reported_fill = snap
-            .amount_filled_wei()
-            .is_some_and(|w| wei_to_f64(w) > order.filled_qty + FILL_EPSILON);
-        let missing_full_fill =
-            snap.is_filled() && order.filled_qty + FILL_EPSILON < order.quantity;
-        if missing_reported_fill || missing_full_fill {
-            return out;
-        }
-
-        order.closed = true;
-        if snap.is_filled() {
-            return out;
-        }
-        let event = if (snap.is_expired() || snap.is_invalidated()) && !order.cancel_requested {
-            OrderEvent::Expired {
-                timestamp: observed_ts,
-                internal_order_id: internal_id.clone(),
-                transaction_hash: None,
-            }
-        } else if order.cancel_requested {
-            OrderEvent::CancelAccepted {
-                timestamp: observed_ts,
-                internal_order_id: internal_id.clone(),
-                transaction_hash: None,
-            }
-        } else {
-            OrderEvent::Expired {
-                timestamp: observed_ts,
-                internal_order_id: internal_id.clone(),
-                transaction_hash: None,
-            }
-        };
-        out.push(VenueEvent::local(event));
-        out
-    }
-
-    fn record_venue_id(&mut self, internal_id: &InternalOrderId, vid: Option<&str>) {
+    pub(super) fn record_venue_id(&mut self, internal_id: &InternalOrderId, vid: Option<&str>) {
         if let Some(vid) = vid.map(str::trim).filter(|s| !s.is_empty())
             && let Some(order) = self.orders.get_mut(internal_id)
         {
@@ -710,118 +584,7 @@ impl PredictOrderTracker {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_confirmed_fill(
-        &mut self,
-        internal_id: &InternalOrderId,
-        fill_id: String,
-        shares_wei_opt: Option<&str>,
-        price_wei_opt: Option<&str>,
-        collateral_wei_opt: Option<&str>,
-        is_maker_opt: Option<bool>,
-        role_opt: Option<&str>,
-        fee_wei_opt: Option<&str>,
-        fee_type_opt: Option<&str>,
-        transaction_hash: Option<String>,
-        venue_ts: Option<Timestamp>,
-        observed_ts: Timestamp,
-    ) -> Result<(Vec<VenueEvent>, u128, u128), ExecutionError> {
-        let shares_wei = shares_wei_opt
-            .ok_or_else(|| {
-                ExecutionError::new(format!(
-                    "Predict fill {fill_id} missing exact executedSizeWei"
-                ))
-            })
-            .and_then(|s| parse_wei_u128(s).map_err(ExecutionError::new))?;
-        let quantity = wei_to_f64(shares_wei);
-        if !quantity.is_finite() || quantity <= 0.0 {
-            return Err(ExecutionError::new(format!(
-                "Predict fill {fill_id} has non-positive quantity {quantity}"
-            )));
-        }
-
-        let order = self.orders.get_mut(internal_id).ok_or_else(|| {
-            ExecutionError::new(format!("Predict fill {fill_id} lost tracked order"))
-        })?;
-        let mut out = Vec::new();
-        if !order.accepted {
-            order.accepted = true;
-            let vid = order
-                .venue_order_id
-                .clone()
-                .unwrap_or_else(|| order.order_hash_lower.clone());
-            out.push(wrap_event(
-                OrderEvent::Accepted {
-                    timestamp: venue_ts.unwrap_or(observed_ts),
-                    internal_order_id: internal_id.clone(),
-                    venue_order_id: VenueOrderId::from(vid),
-                    transaction_hash: None,
-                },
-                venue_ts,
-            ));
-        }
-
-        let (price, price_wei) = if let Some(raw) = price_wei_opt {
-            let pw = parse_wei_u128(raw).map_err(ExecutionError::new)?;
-            (wei_to_f64(pw), pw)
-        } else if let Some(col_raw) = collateral_wei_opt {
-            let col = wei_to_f64(parse_wei_u128(col_raw).map_err(ExecutionError::new)?);
-            let p = col / quantity;
-            (p, (p * 1e18).round() as u128)
-        } else {
-            (order.limit_price, (order.limit_price * 1e18).round() as u128)
-        };
-
-        let fee_raw = match fee_wei_opt {
-            Some(raw) => wei_to_f64(parse_wei_u128(raw).map_err(ExecutionError::new)?),
-            None => 0.0,
-        };
-        let fee_in_shares = fee_type_opt
-            .map(|t| t.eq_ignore_ascii_case("SHARES"))
-            .unwrap_or(false);
-        let (fee_quote, fee_shares) = if fee_in_shares {
-            (fee_raw * price, fee_raw)
-        } else {
-            (fee_raw, 0.0)
-        };
-
-        let liquidity = match (is_maker_opt, role_opt) {
-            (Some(true), _) => FillLiquidity::Passive,
-            (Some(false), _) => FillLiquidity::Aggressive,
-            (None, Some(r)) if r.eq_ignore_ascii_case("MAKER") => FillLiquidity::Passive,
-            (None, Some(r)) if r.eq_ignore_ascii_case("TAKER") => FillLiquidity::Aggressive,
-            _ => FillLiquidity::Passive,
-        };
-
-        order.filled_qty += quantity;
-        let full_fill = order.filled_qty + FILL_EPSILON >= order.quantity;
-        if full_fill {
-            order.closed = true;
-        }
-        match order.side {
-            Side::Buy => self.session_net_fill_qty += quantity - fee_shares,
-            Side::Sell => self.session_net_fill_qty -= quantity + fee_shares,
-        }
-
-        out.push(wrap_event(
-            OrderEvent::Filled {
-                timestamp: venue_ts.unwrap_or(observed_ts),
-                internal_order_id: internal_id.clone(),
-                fill_id,
-                liquidity,
-                side: order.side,
-                price,
-                quantity,
-                fee_quote,
-                transaction_hash,
-                left_book: full_fill,
-            },
-            venue_ts,
-        ));
-        Ok((out, shares_wei, price_wei))
-    }
-
-    fn resolve_internal_id(
+    pub(super) fn resolve_internal_id(
         &self,
         order_hash: Option<&str>,
         order_id: Option<&str>,
@@ -840,26 +603,52 @@ impl PredictOrderTracker {
     }
 }
 
-fn wrap_event(event: OrderEvent, venue_ts: Option<Timestamp>) -> VenueEvent {
+pub(super) fn derive_price_wei_opt(
+    price_wei_opt: Option<&str>,
+    collateral_wei_opt: Option<&str>,
+    shares_wei: u128,
+) -> Option<u128> {
+    if let Some(pw) = price_wei_opt.and_then(|p| parse_wei_u128(p).ok()) {
+        return Some(pw);
+    }
+    if shares_wei > 0
+        && let Some(col) = collateral_wei_opt.and_then(|c| parse_wei_u128(c).ok())
+    {
+        return mul_div_round_u128(col, WEI_SCALE, shares_wei);
+    }
+    None
+}
+
+pub(super) fn fills_match(
+    recorded: (u128, u128),
+    candidate_shares: u128,
+    candidate_price_opt: Option<u128>,
+) -> bool {
+    recorded.0 == candidate_shares
+        && candidate_price_opt
+            .is_none_or(|p| recorded.1.abs_diff(p) <= PRICE_WEI_MATCH_TOLERANCE)
+}
+
+pub(super) fn wrap_event(event: OrderEvent, venue_ts: Option<Timestamp>) -> VenueEvent {
     match venue_ts {
         Some(_) => VenueEvent::venue(event),
         None => VenueEvent::local(event),
     }
 }
 
-fn normalized_opt(raw: Option<&str>) -> Option<String> {
+pub(super) fn normalized_opt(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
 
-fn normalized_lower_opt(raw: Option<&str>) -> Option<String> {
+pub(super) fn normalized_lower_opt(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
 }
 
-fn scoped_key(order_hash_lower: &str, fill_key: &str) -> String {
+pub(super) fn scoped_key(order_hash_lower: &str, fill_key: &str) -> String {
     format!("{order_hash_lower}:{fill_key}")
 }
 
@@ -871,28 +660,6 @@ fn settlement_key(settlement_id: Option<&str>, tx_hash: Option<&str>) -> String 
         return tx;
     }
     format!("fill-{}", now_timestamp_ns())
-}
-
-fn activity_dedup_keys(act: &RestActivity) -> Vec<String> {
-    let scope = act
-        .order_hash
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .or_else(|| normalized_opt(act.order_id.as_deref()))
-        .unwrap_or_default();
-    let mut keys = Vec::new();
-    if let Some(sid) = normalized_opt(act.settlement_id.as_deref()) {
-        keys.push(format!("sid:{scope}:{sid}"));
-    }
-    if let Some(tx) = normalized_lower_opt(act.transaction_hash.as_deref()) {
-        keys.push(format!("tx:{scope}:{tx}"));
-    }
-    if let Some(id) = normalized_opt(act.id.as_deref()) {
-        keys.push(format!("id:{scope}:{id}"));
-    }
-    keys
 }
 
 #[cfg(test)]

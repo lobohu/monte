@@ -187,7 +187,13 @@ pub fn quantize_order_wei(
                     "GTD Bid (price_wei={price_wei} * shares_wei={shares_wei}) is not an exact multiple of 1e18"
                 ))
             })?,
-        _ => mul_div_floor_u128(price_wei, shares_wei, WEI_SCALE).ok_or_else(|| {
+        (Side::Buy, _) => mul_div_floor_u128(price_wei, shares_wei, WEI_SCALE).ok_or_else(|| {
+            RejectReason::InvalidSize("order notional overflows u128".to_owned())
+        })?,
+        // For Sell orders, takerAmount is the minimum USDT demanded for makerAmount
+        // shares: round UP so effective limit price (takerAmount / makerAmount) is
+        // never worse than the requested limit price.
+        (Side::Sell, _) => mul_div_ceil_u128(price_wei, shares_wei, WEI_SCALE).ok_or_else(|| {
             RejectReason::InvalidSize("order notional overflows u128".to_owned())
         })?,
     };
@@ -267,49 +273,85 @@ pub fn wei_str_to_f64(raw: &str) -> Result<f64, String> {
     Ok(wei_to_f64(parse_wei_u128(raw)?))
 }
 
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
+/// Exact 256-bit product `(hi, lo)` of two `u128` values (`hi * 2^128 + lo`).
+#[inline]
+fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    const MASK64: u128 = 0xFFFF_FFFF_FFFF_FFFF;
+    let a_lo = a & MASK64;
+    let a_hi = a >> 64;
+    let b_lo = b & MASK64;
+    let b_hi = b >> 64;
+
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+
+    let mid = (ll >> 64) + (lh & MASK64) + (hl & MASK64);
+    let lo = (ll & MASK64) | (mid << 64);
+    let hi = hh + (lh >> 64) + (hl >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+/// Exact 256-by-128 division returning `(quotient, remainder)` when the quotient
+/// fits in `u128` (i.e. `d != 0` and `hi < d`).
+#[inline]
+fn div_rem_u256_by_u128(hi: u128, lo: u128, d: u128) -> Option<(u128, u128)> {
+    if d == 0 || hi >= d {
+        return None;
     }
-    a
+    if hi == 0 {
+        return Some((lo / d, lo % d));
+    }
+    let mut rem = hi;
+    let mut quot = 0u128;
+    for i in (0..128).rev() {
+        let bit = (lo >> i) & 1;
+        let overflow = (rem >> 127) != 0;
+        rem = (rem << 1) | bit;
+        if overflow || rem >= d {
+            rem = rem.wrapping_sub(d);
+            quot |= 1u128 << i;
+        }
+    }
+    Some((quot, rem))
 }
 
 pub fn mul_div_exact_u128(a: u128, b: u128, d: u128) -> Option<u128> {
-    if d == 0 {
-        return None;
-    }
-    let g1 = gcd_u128(a, d);
-    let a1 = a / g1;
-    let d1 = d / g1;
-    let g2 = gcd_u128(b, d1);
-    let b1 = b / g2;
-    let d2 = d1 / g2;
-    if d2 != 1 {
-        return None;
-    }
-    a1.checked_mul(b1)
+    let (hi, lo) = mul_u128_wide(a, b);
+    let (q, r) = div_rem_u256_by_u128(hi, lo, d)?;
+    (r == 0).then_some(q)
 }
 
-fn mul_div_floor_u128(a: u128, b: u128, d: u128) -> Option<u128> {
-    if d == 0 {
-        return None;
+pub fn mul_div_floor_u128(a: u128, b: u128, d: u128) -> Option<u128> {
+    let (hi, lo) = mul_u128_wide(a, b);
+    div_rem_u256_by_u128(hi, lo, d).map(|(q, _)| q)
+}
+
+pub fn mul_div_ceil_u128(a: u128, b: u128, d: u128) -> Option<u128> {
+    let (hi, lo) = mul_u128_wide(a, b);
+    let (q, r) = div_rem_u256_by_u128(hi, lo, d)?;
+    if r == 0 {
+        Some(q)
+    } else {
+        q.checked_add(1)
     }
-    let g1 = gcd_u128(a, d);
-    let a1 = a / g1;
-    let d1 = d / g1;
-    let g2 = gcd_u128(b, d1);
-    let b1 = b / g2;
-    let d2 = d1 / g2;
-    if let Some(prod) = a1.checked_mul(b1) {
-        return Some(prod / d2);
+}
+
+pub fn mul_div_round_u128(a: u128, b: u128, d: u128) -> Option<u128> {
+    let (hi, lo) = mul_u128_wide(a, b);
+    let (q, r) = div_rem_u256_by_u128(hi, lo, d)?;
+    let half = d / 2;
+    let round_up = if d.is_multiple_of(2) {
+        r >= half
+    } else {
+        r > half
+    };
+    if round_up {
+        q.checked_add(1)
+    } else {
+        Some(q)
     }
-    let q = a1 / d2;
-    let r = a1 % d2;
-    let hi = q.checked_mul(b1)?;
-    let lo = r.checked_mul(b1)? / d2;
-    hi.checked_add(lo)
 }
 
 #[cfg(test)]
@@ -383,5 +425,75 @@ mod tests {
         let p4 = PredictPricePrecision::from_decimal_precision(4).unwrap();
         let q = quantize_order(Side::Buy, 0.5432, 1_000_000.0, PredictTimeInForce::Gtd, p4).unwrap();
         assert_eq!(q.notional_wei, 543_200 * WEI_SCALE);
+    }
+
+    #[test]
+    fn wide_mul_div_handles_coprime_large_values_and_overflow_bounds() {
+        // Coprime inputs where intermediate a * b > u128::MAX and a < d
+        // (previously failed in the old fallback path even though true result fits u128).
+        let a = WEI_SCALE - 1;
+        let b = 10_000_000_000_000_000_000_001u128; // > 10^22, coprime with 10^18
+        let floor = mul_div_floor_u128(a, b, WEI_SCALE).unwrap();
+        let ceil = mul_div_ceil_u128(a, b, WEI_SCALE).unwrap();
+        // (10^18 - 1) * (10^22 + 1) / 10^18 = 10^22 - 10^4 + (10^18 - 1)/10^18
+        assert_eq!(floor, b - 10_001);
+        assert_eq!(ceil, b - 10_000);
+        assert_eq!(mul_div_exact_u128(a, b, WEI_SCALE), None);
+
+        // Division by zero and true u128 quotient overflow return None.
+        assert_eq!(mul_div_floor_u128(10, 20, 0), None);
+        assert_eq!(mul_div_ceil_u128(10, 20, 0), None);
+        assert_eq!(mul_div_floor_u128(u128::MAX, u128::MAX, 1), None);
+        assert_eq!(mul_div_ceil_u128(u128::MAX, 2, 2), Some(u128::MAX));
+        assert_eq!(mul_div_ceil_u128(u128::MAX, 3, 2), None);
+        // Round-to-nearest checks.
+        assert_eq!(mul_div_round_u128(1, 3, 2), Some(2));
+        assert_eq!(mul_div_round_u128(1, 1, 3), Some(0));
+        assert_eq!(mul_div_round_u128(2, 1, 3), Some(1));
+    }
+
+    #[test]
+    fn sell_rounds_taker_amount_up_while_ioc_buy_rounds_maker_amount_down() {
+        let p2 = PredictPricePrecision::from_decimal_precision(2).unwrap();
+        // price = 0.33, shares = 10 + 1e-18 wei -> exact product = 3.3 + 3.3e-19
+        let shares = 10 * WEI_SCALE + 1;
+        let price = 330_000_000_000_000_000u128;
+        let sell = quantize_order_wei(Side::Sell, price, shares, PredictTimeInForce::Gtd, p2).unwrap();
+        assert_eq!(sell.taker_amount, 3_300_000_000_000_000_001);
+        let ioc_buy =
+            quantize_order_wei(Side::Buy, price, shares, PredictTimeInForce::Ioc, p2).unwrap();
+        assert_eq!(ioc_buy.maker_amount, 3_300_000_000_000_000_000);
+    }
+
+    #[test]
+    fn rejects_nan_inf_negative_and_boundary_inputs() {
+        let p2 = PredictPricePrecision::from_decimal_precision(2).unwrap();
+        for bad_price in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5, 0.0, 1.0, 1.5] {
+            assert!(matches!(
+                quantize_order(Side::Buy, bad_price, 10.0, PredictTimeInForce::Gtd, p2),
+                Err(RejectReason::InvalidPrice(_))
+            ));
+        }
+        for bad_qty in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 0.005, 1e30] {
+            assert!(matches!(
+                quantize_order(Side::Buy, 0.50, bad_qty, PredictTimeInForce::Gtd, p2),
+                Err(RejectReason::InvalidSize(_))
+            ));
+        }
+        assert!(PredictPricePrecision::from_decimal_precision(0).is_err());
+        assert!(PredictPricePrecision::from_decimal_precision(7).is_err());
+        assert!(PredictPricePrecision::from_tick_size(f64::NAN).is_err());
+        assert!(PredictPricePrecision::from_tick_size(0.05).is_err());
+        assert!(validate_expiration(1_000, 1_119).is_err());
+        assert!(validate_expiration(1_000, 1_120).is_ok());
+        assert!(validate_expiration(1_000, 1_000 + MAX_EXPIRATION_SECS).is_ok());
+        assert!(validate_expiration(1_000, 1_000 + MAX_EXPIRATION_SECS + 1).is_err());
+        assert!(parse_wei_u128("").is_err());
+        assert!(parse_wei_u128("-1").is_err());
+        assert!(parse_wei_u128("12a").is_err());
+        // Low-price sell >= 1.0 share is valid even when notional < 1.0 USDT.
+        let low_sell = quantize_order(Side::Sell, 0.10, 2.0, PredictTimeInForce::Gtd, p2).unwrap();
+        assert_eq!(low_sell.maker_amount, 2 * WEI_SCALE);
+        assert_eq!(low_sell.taker_amount, 200_000_000_000_000_000);
     }
 }

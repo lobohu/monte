@@ -525,4 +525,39 @@ mod tests {
         assert!(error.contains("held by pid"), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn predict_key_and_account_claims_detect_conflicts_and_validate_names() {
+        let dir = std::env::temp_dir().join(format!("monte-predict-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let _key_lock = acquire(&dir, "predict-key-deadbeef01", |_| unreachable!()).unwrap();
+        let key_err = acquire(&dir, "predict-key-deadbeef01", |holder| {
+            format!("Predict API key already held by {holder}")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(key_err.contains("Predict API key already held by pid"), "{key_err}");
+        acquire(&dir, "predict-key-deadbeef02", |_| unreachable!()).unwrap();
+
+        let _acct_lock = acquire(
+            &dir,
+            "predict-account-0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+            |_| unreachable!(),
+        )
+        .unwrap();
+        let acct_err = acquire(
+            &dir,
+            "predict-account-0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+            |holder| format!("Predict account already held by {holder}"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(acct_err.contains("Predict account already held by pid"), "{acct_err}");
+
+        assert!(claim_predict_key("../escape").is_err());
+        assert!(claim_predict_account("../escape").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
