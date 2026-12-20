@@ -186,7 +186,7 @@ pub struct WalletEventPayload {
     pub details: Option<WsOrderDetails>,
     #[serde(default)]
     pub settlement_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "txHash")]
     pub transaction_hash: Option<String>,
     #[serde(default)]
     pub is_maker: Option<bool>,

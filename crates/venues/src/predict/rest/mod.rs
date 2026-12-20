@@ -21,7 +21,6 @@ use super::units::{PredictPricePrecision, parse_wei_u128, wei_to_f64};
 use super::{MarketDefinition, MarketId, fetch_definitions, rest_client};
 use crate::evm::abi::Word;
 use crate::worker::now_timestamp_ns;
-use chrono::{DateTime, SecondsFormat};
 use monte_core::{InstrumentId, Timestamp};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -796,13 +795,17 @@ impl PredictRestClient {
     ) -> Result<Vec<RestActivity>, PredictRestError> {
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
-        let occurred_after_param = occurred_after_ns.and_then(format_ns_rfc3339);
+        // Predict `/v2/account/activity` expects `occurredAfter` as a Unix
+        // timestamp in milliseconds (`integer_int64 >= 1_000_000_000_000`).
+        let occurred_after_ms = occurred_after_ns
+            .map(|ns| ns / 1_000_000)
+            .filter(|&ms| ms >= 1_000_000_000_000);
 
         for _ in 0..MAX_PAGES {
             let mut path = String::from("/v2/account/activity?eventTypes=MATCH_SUCCESS");
-            if let Some(ref ts) = occurred_after_param {
+            if let Some(ms) = occurred_after_ms {
                 path.push_str("&occurredAfter=");
-                path.push_str(&encode_query_component(ts));
+                path.push_str(&ms.to_string());
             }
             if let Some(ref c) = cursor {
                 path.push_str("&after=");
@@ -942,13 +945,6 @@ async fn read_ok_body_bounded(
         buf.extend_from_slice(&chunk);
     }
     String::from_utf8(buf).map_err(|e| format!("non-UTF-8 response body: {e}"))
-}
-
-fn format_ns_rfc3339(ns: Timestamp) -> Option<String> {
-    let secs = i64::try_from(ns / 1_000_000_000).ok()?;
-    let nanos = (ns % 1_000_000_000) as u32;
-    DateTime::from_timestamp(secs, nanos)
-        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
 fn encode_query_component(raw: &str) -> String {

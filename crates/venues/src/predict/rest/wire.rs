@@ -734,6 +734,25 @@ pub fn classify_submit_reject(status: Option<u16>, message: &str) -> RejectReaso
     {
         return RejectReason::InvalidSize(message.to_owned());
     }
+    if lower.contains("insufficient")
+        || lower.contains("allowance")
+        || lower.contains("balance")
+        || lower.contains("collateral")
+        || lower.contains("market_paused")
+        || lower.contains("market paused")
+        || lower.contains("market_halted")
+        || lower.contains("market halted")
+        || lower.contains("market_closed")
+        || lower.contains("market closed")
+        || lower.contains("not open for trading")
+        || lower.contains("suspended")
+        || lower.contains("max_open_orders")
+        || lower.contains("max open orders")
+        || lower.contains("maximum open orders")
+        || lower.contains("too many open orders")
+    {
+        return RejectReason::VenueError(message.to_owned());
+    }
     if matches!(status, Some(400 | 422))
         || lower.contains("create_order_")
         || lower.contains("nomarketmatch")
@@ -741,10 +760,6 @@ pub fn classify_submit_reject(status: Option<u16>, message: &str) -> RejectReaso
         || lower.contains("invalid order")
         || lower.contains("invalid signature")
         || lower.contains("expiration")
-        || lower.contains("insufficient")
-        || lower.contains("allowance")
-        || lower.contains("balance")
-        || lower.contains("collateral")
     {
         return RejectReason::InvalidOrder(message.to_owned());
     }

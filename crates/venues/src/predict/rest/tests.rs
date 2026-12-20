@@ -29,6 +29,24 @@ fn reject_classification_maps_every_specific_reason() {
     ));
     assert!(matches!(
         classify_submit_reject(Some(422), "Insufficient collateral balance"),
+        RejectReason::VenueError(_)
+    ));
+    assert!(matches!(
+        classify_submit_reject(
+            Some(400),
+            "create_order_insufficient_collateral_allowance: Insufficient collateral: USDT allowance is less than the total bid amount.",
+        ),
+        RejectReason::VenueError(_)
+    ));
+    assert!(matches!(
+        classify_submit_reject(
+            Some(400),
+            "create_order_insufficient_shares_balance: Insufficient shares: token balance is less than the total ask amount.",
+        ),
+        RejectReason::VenueError(_)
+    ));
+    assert!(matches!(
+        classify_submit_reject(Some(400), "create_order_invalid_signature: bad sig"),
         RejectReason::InvalidOrder(_)
     ));
     assert!(matches!(
@@ -472,6 +490,14 @@ async fn pagination_cursor_early_stop_and_max_pages_guard() {
             );
         }
         if path.starts_with("/v2/account/activity") {
+            if let Some(after_idx) = path.find("occurredAfter=") {
+                let rest_q = &path[after_idx + "occurredAfter=".len()..];
+                let val = rest_q.split('&').next().unwrap_or("");
+                assert!(
+                    val.len() >= 13 && val.bytes().all(|b| b.is_ascii_digit()),
+                    "occurredAfter must be a Unix ms integer, got: {val}"
+                );
+            }
             *act_cl.lock().unwrap() += 1;
             return (
                 200,
