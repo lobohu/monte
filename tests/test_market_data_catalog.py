@@ -366,6 +366,11 @@ class MarketDataCatalogTests(unittest.TestCase):
                 "events",
             ),
             (
+                ("predict", "events", "5329869"),
+                "PREDICT.BTC-UPDOWN-5M-1797692400_UP_A1B2C3D4",
+                "events",
+            ),
+            (
                 ("pendlelob", "events", "143_0x9bf15c1824a4158d6f9c4ba8a19819e700f5e88b_pt"),
                 "PENDLELOB.143.PT_SUSDE_28JAN2027_9BF15C",
                 "events",

@@ -1,0 +1,172 @@
+{
+  "type": "record",
+  "name": "MarketEvent",
+  "namespace": "com.predict.marketdata.v1",
+  "doc": "Predict.fun CLOB public WebSocket market data event row stored in an Avro Object Container File.",
+  "fields": [
+    {
+      "name": "eventType",
+      "type": {
+        "type": "enum",
+        "name": "EventType",
+        "symbols": ["Reserved0", "Snapshot", "L2Update", "Trade"]
+      },
+      "doc": "Valid binary enum codes are Snapshot=1, L2Update=2, Trade=3. Reserved0 is invalid."
+    },
+    {
+      "name": "sequenceNumber",
+      "type": "long",
+      "doc": "Writer-local monotonic sequence number used to preserve WebSocket receive order per market."
+    },
+    {
+      "name": "timestampNs",
+      "type": "long",
+      "doc": "Predict.fun updateTimestampMs converted to Unix epoch nanoseconds, or receivedTimestampNs for synthetic minute book images."
+    },
+    {
+      "name": "receivedTimestampNs",
+      "type": "long",
+      "doc": "Local socket-read receive time in Unix epoch nanoseconds from ReadStamped<TcpStream>."
+    },
+    {
+      "name": "marketId",
+      "type": "long",
+      "doc": "Predict.fun native numeric market ID."
+    },
+    {
+      "name": "tokenId",
+      "type": "string",
+      "doc": "Primary outcome (indexSet == 1) ERC-1155 token ID (positionId, falling back to onChainId)."
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "Normalized instrument symbol after the PREDICT. prefix."
+    },
+    {
+      "name": "orderCount",
+      "type": ["null", "long"],
+      "default": null,
+      "doc": "Active order count reported on predictOrderbook/{marketId} when present."
+    },
+    {
+      "name": "lastOrderSettledId",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "ID of lastOrderSettled reported on predictOrderbook/{marketId} when present."
+    },
+    {
+      "name": "lastOrderSettledPrice",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Price of lastOrderSettled reported on predictOrderbook/{marketId} when present."
+    },
+    {
+      "name": "lastOrderSettledSide",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Side of lastOrderSettled (Bid/Ask) reported on predictOrderbook/{marketId} when present."
+    },
+    {
+      "name": "lastOrderSettledOutcome",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Outcome of lastOrderSettled (Yes/No) reported on predictOrderbook/{marketId} when present."
+    },
+    {
+      "name": "lastOrderSettledKind",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Order kind of lastOrderSettled (LIMIT/MARKET) reported on predictOrderbook/{marketId} when present."
+    },
+    {
+      "name": "payload",
+      "type": [
+        {
+          "type": "record",
+          "name": "SnapshotPayload",
+          "fields": [
+            {
+              "name": "bids",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "SnapshotBidLevel",
+                  "fields": [
+                    { "name": "price", "type": "double" },
+                    { "name": "size", "type": "double" }
+                  ]
+                }
+              }
+            },
+            {
+              "name": "asks",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "SnapshotAskLevel",
+                  "fields": [
+                    { "name": "price", "type": "double" },
+                    { "name": "size", "type": "double" }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "L2UpdatePayload",
+          "fields": [
+            {
+              "name": "changes",
+              "type": {
+                "type": "array",
+                "items": {
+                  "type": "record",
+                  "name": "LevelChange",
+                  "fields": [
+                    {
+                      "name": "side",
+                      "type": {
+                        "type": "enum",
+                        "name": "BookSide",
+                        "symbols": ["Reserved0", "Buy", "Sell"]
+                      }
+                    },
+                    { "name": "price", "type": "double" },
+                    {
+                      "name": "size",
+                      "type": "double",
+                      "doc": "Updated aggregate quantity at the price level. Zero removes the level."
+                    }
+                  ]
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "TradePayload",
+          "fields": [
+            {
+              "name": "side",
+              "type": {
+                "type": "enum",
+                "name": "TradeSide",
+                "symbols": ["Reserved0", "Buy", "Sell"]
+              }
+            },
+            { "name": "price", "type": "double" },
+            { "name": "size", "type": "double" },
+            { "name": "tradeId", "type": "string" }
+          ]
+        }
+      ],
+      "doc": "Event-specific payload aligned with EventType and level_archive."
+    }
+  ]
+}

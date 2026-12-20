@@ -1669,10 +1669,15 @@ dependencies = [
  "num-traits",
  "rand 0.9.4",
  "reqwest",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
+ "url",
+ "webpki-roots 0.26.11",
  "zstd 0.13.6",
 ]
 

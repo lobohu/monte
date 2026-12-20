@@ -1146,6 +1146,7 @@ mod tests {
             "LIGHTER",
             "OKX",
             "POLYMARKET",
+            "PREDICT",
             "CRYSTAL",
             "HELLOTRADE",
             "UPBIT",
@@ -1362,6 +1363,18 @@ mod tests {
         assert!(pm.feed_waits_for_a_snapshot());
         assert!(!pm.trades_lead_the_book());
         assert!(!pm.trades_lead_the_book_by_sequence());
+    }
+
+    #[test]
+    fn predict_is_uncapped_waits_for_snapshot_and_does_not_clean_book_on_trades() {
+        let pr = exchange("PREDICT.BTC-UPDOWN-5M-1797694200_UP_F5EC945B");
+        assert_eq!(pr, SourceExchange::Predict);
+        assert!(!pr.is_onchain());
+        assert!(!pr.is_order_by_order());
+        assert!(!pr.caps_book_depth());
+        assert!(pr.feed_waits_for_a_snapshot());
+        assert!(!pr.trades_lead_the_book());
+        assert!(!pr.trades_lead_the_book_by_sequence());
     }
 
     #[test]

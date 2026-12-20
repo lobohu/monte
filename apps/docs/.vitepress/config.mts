@@ -436,6 +436,7 @@ const config = withMermaid({
               { text: "Pendle V2 AMM (PENDLE)", link: "/venues/market-data/pendle" },
               { text: "Pendle LOB", link: "/venues/market-data/pendle-lob" },
               { text: "Polymarket", link: "/venues/market-data/polymarket" },
+              { text: "Predict.fun", link: "/venues/market-data/predict" },
               { text: "QFEX", link: "/venues/market-data/qfex" },
               { text: "Travix", link: "/venues/market-data/travix" },
               { text: "Uniswap v3 (UNIV3)", link: "/venues/market-data/univ3" },

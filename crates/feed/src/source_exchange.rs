@@ -27,6 +27,7 @@ pub enum SourceExchange {
     Lighter,
     Okx,
     Polymarket,
+    Predict,
     Qfex,
     Crystal,
     HelloTrade,
@@ -89,6 +90,7 @@ impl SourceExchange {
             Some(("LIGHTER", _)) => Self::Lighter,
             Some(("OKX", _)) => Self::Okx,
             Some(("POLYMARKET", _)) => Self::Polymarket,
+            Some(("PREDICT", _)) => Self::Predict,
             Some(("QFEX", _)) => Self::Qfex,
             Some(("CRYSTAL", _)) => Self::Crystal,
             Some(("HELLOTRADE", _)) => Self::HelloTrade,
@@ -138,6 +140,7 @@ impl SourceExchange {
             | Self::Okx
             | Self::PendleLob
             | Self::Polymarket
+            | Self::Predict
             | Self::Qfex
             | Self::HelloTrade
             | Self::Travix
@@ -174,6 +177,7 @@ impl SourceExchange {
             | Self::Lighter
             | Self::Okx
             | Self::Polymarket
+            | Self::Predict
             | Self::Qfex
             | Self::HelloTrade
             | Self::Travix
@@ -224,6 +228,7 @@ impl SourceExchange {
             | Self::Pendle
             | Self::PendleLob
             | Self::Polymarket
+            | Self::Predict
             | Self::Qfex
             | Self::Crystal
             | Self::HelloTrade
@@ -285,6 +290,7 @@ impl SourceExchange {
             | Self::Pendle
             | Self::PendleLob
             | Self::Polymarket
+            | Self::Predict
             | Self::Qfex
             | Self::Crystal
             | Self::Travix
@@ -333,6 +339,7 @@ impl SourceExchange {
             | Self::Pendle
             | Self::PendleLob
             | Self::Polymarket
+            | Self::Predict
             | Self::Crystal
             | Self::Travix
             | Self::Univ3

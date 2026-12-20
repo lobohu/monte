@@ -72,6 +72,8 @@ impl QueueModel {
             SourceExchange::Gate => levels(false, GATE_BOOK_LEAD_NS),
             // Measured 2026-12-11 (123 & 376 trades): book leads 90–95% of trades (p50 21.6 ms, p90 39.5 ms).
             SourceExchange::Polymarket => levels(false, 50_000_000),
+            // Predict.fun public WS streams book snapshots without a standalone trade feed.
+            SourceExchange::Predict => levels(false, 0),
             SourceExchange::Bitget
             | SourceExchange::Bybit
             | SourceExchange::Kraken

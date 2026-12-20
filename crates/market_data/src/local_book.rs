@@ -27,6 +27,62 @@ impl LocalBook {
         }
     }
 
+    /// Diff a full snapshot against the current book, update the book in
+    /// place, and return the incremental [`LevelChange`]s (removals first so
+    /// price shifts across a shared tick never transiently cross or lock).
+    pub(crate) fn diff_and_reset(&mut self, bids: &[Level], asks: &[Level]) -> Vec<LevelChange> {
+        let mut next_bids = BTreeMap::new();
+        for level in bids {
+            set_level(&mut next_bids, level.price, level.size);
+        }
+        let mut next_asks = BTreeMap::new();
+        for level in asks {
+            set_level(&mut next_asks, level.price, level.size);
+        }
+        let mut changes = Vec::new();
+        // Emit removals on both sides first.
+        for &bits in self.bids.keys() {
+            if !next_bids.contains_key(&bits) {
+                changes.push(LevelChange {
+                    side: Side::Buy,
+                    price: f64::from_bits(bits),
+                    size: 0.0,
+                });
+            }
+        }
+        for &bits in self.asks.keys() {
+            if !next_asks.contains_key(&bits) {
+                changes.push(LevelChange {
+                    side: Side::Sell,
+                    price: f64::from_bits(bits),
+                    size: 0.0,
+                });
+            }
+        }
+        // Then emit added or resized levels.
+        for (&bits, &size) in next_bids.iter().rev() {
+            if self.bids.get(&bits).is_none_or(|old| old.to_bits() != size.to_bits()) {
+                changes.push(LevelChange {
+                    side: Side::Buy,
+                    price: f64::from_bits(bits),
+                    size,
+                });
+            }
+        }
+        for (&bits, &size) in &next_asks {
+            if self.asks.get(&bits).is_none_or(|old| old.to_bits() != size.to_bits()) {
+                changes.push(LevelChange {
+                    side: Side::Sell,
+                    price: f64::from_bits(bits),
+                    size,
+                });
+            }
+        }
+        self.bids = next_bids;
+        self.asks = next_asks;
+        changes
+    }
+
     pub(crate) fn clear(&mut self) {
         self.bids.clear();
         self.asks.clear();

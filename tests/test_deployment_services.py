@@ -635,6 +635,7 @@ class DeploymentServicesTests(unittest.TestCase):
             ("coinbase_recorder", {"product_id": "MON-USD"}, {"product_id": 1}),
             ("kraken_recorder", {"pair": "BTC/USD"}, {"pair": ""}),
             ("polymarket_recorder", {"token_id": "6356300951"}, {"token_id": ""}),
+            ("predict_recorder", {"market_id": 5329869}, {"market_id": "5329869"}),
             ("upbit_recorder", {"market": "KRW-BTC"}, {"market": ""}),
             ("extended_recorder", {"market": "BTC-USD"}, {"market": ""}),
             ("qfex_recorder", {"symbol": "AAPL-USD"}, {"symbol": ""}),

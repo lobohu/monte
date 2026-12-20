@@ -28,6 +28,7 @@ pub mod okx;
 pub mod pendle;
 pub mod pendle_lob;
 pub mod polymarket;
+pub mod predict;
 pub mod pyth;
 pub mod qfex;
 pub mod resting_at_startup;

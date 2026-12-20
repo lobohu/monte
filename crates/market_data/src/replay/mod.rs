@@ -32,6 +32,7 @@ mod okx;
 pub(crate) mod onchain;
 mod pendle_lob;
 mod polymarket;
+mod predict;
 #[cfg(feature = "profiling")]
 mod profile;
 mod pyth;
@@ -96,6 +97,7 @@ use num_traits::ToPrimitive;
 use okx::OkxHistoricalSource;
 use pendle_lob::PendleLobHistoricalSource;
 use polymarket::PolymarketHistoricalSource;
+use predict::PredictHistoricalSource;
 use pyth::PythHistoricalSource;
 use qfex::QfexHistoricalSource;
 use receive_time::ReceiveClock;
@@ -960,6 +962,16 @@ impl HistoricalMarketDataReader {
                 profile.as_deref_mut(),
             ),
             "POLYMARKET" => PolymarketHistoricalSource.load_packets(
+                &self.market_data_root,
+                instrument,
+                start_ns,
+                end_ns,
+                require_end_coverage,
+                continuation.as_deref_mut(),
+                #[cfg(feature = "profiling")]
+                profile.as_deref_mut(),
+            ),
+            "PREDICT" => PredictHistoricalSource.load_packets(
                 &self.market_data_root,
                 instrument,
                 start_ns,

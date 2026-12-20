@@ -114,6 +114,10 @@ pub fn default_fee_bps(instrument: &str) -> Option<FeeBps> {
         // maker rebates on fee-enabled markets, docs.polymarket.com, 2026-12),
         // so there is no single flat bps default.
         polymarket::VENUE => None,
+        // Predict.fun maker fees are 0 bps while taker fees vary per market via
+        // `feeRateBps` and `feeExponent` (nonlinear in price, dev.predict.fun,
+        // 2026-12), so there is no single flat bps default.
+        crate::predict::VENUE => None,
         // Kalshi event fees are nonlinear in price (`ceil(0.07 * C * P * (1 - P))`
         // taker; series-dependent maker fees `ceil(0.0175 * C * P * (1 - P))` or 0),
         // and Kalshi perp/margin fees vary by asset class and member tier

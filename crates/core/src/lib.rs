@@ -54,6 +54,7 @@ const SPOT_QUOTES_ENDING_IN_P: &[&str] = &["GBP"];
 pub fn is_perp_symbol(symbol: &str) -> bool {
     if let Some((first, tail)) = symbol.split_once('.') {
         if first.eq_ignore_ascii_case("POLYMARKET")
+            || first.eq_ignore_ascii_case("PREDICT")
             || first.eq_ignore_ascii_case("PENDLE")
             || first.eq_ignore_ascii_case("PENDLELOB")
             || first.eq_ignore_ascii_case("OUTCOME")
@@ -85,6 +86,7 @@ pub fn is_perp_instrument(instrument: &str) -> bool {
         return is_perp_symbol(instrument);
     };
     if venue.eq_ignore_ascii_case("POLYMARKET")
+        || venue.eq_ignore_ascii_case("PREDICT")
         || venue.eq_ignore_ascii_case("PENDLE")
         || venue.eq_ignore_ascii_case("PENDLELOB")
     {
@@ -438,6 +440,7 @@ mod is_perp_symbol_tests {
             ("BTCGBP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172", false),
+            ("PREDICT.BTC-UPDOWN-5M-1797692400_UP_A1B2C3D4", false),
             ("KALSHI.KXTRUMP", false),
             ("KALSHI.PERP.BTCUSDP", true),
             ("PERP.BTCUSDP", true),
@@ -465,6 +468,7 @@ mod is_perp_symbol_tests {
             ("HYPERLIQUID.OUTCOME.70373_NOP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP", false),
             ("POLYMARKET.BTC-UPDOWN-5M-1796977800_UP_6C76E172", false),
+            ("PREDICT.BTC-UPDOWN-5M-1797692400_UP_A1B2C3D4", false),
             ("KALSHI.KXBTC-26DEC31-T100000", false),
             ("KALSHI.KXTRUMP", false),
             ("KALSHI.PERP.BTCUSDP", true),

@@ -40,7 +40,7 @@ use tokio_tungstenite::{
 /// than one 16 KiB TLS record; on a busy feed that `memset` was half of the
 /// instructions of the thread that reads the venue and publishes. A frame
 /// larger than this still arrives whole: it takes more reads.
-const WEBSOCKET_READ_BUFFER_BYTES: usize = 16 * 1024;
+pub(crate) const WEBSOCKET_READ_BUFFER_BYTES: usize = 16 * 1024;
 
 /// A recorder's connection to its venue.
 pub(crate) type RecorderWebSocket = WebSocketStream<MaybeTlsStream<ReadStamped<TcpStream>>>;
@@ -254,6 +254,33 @@ fn set_busy_poll(fd: RawFd) {
 #[cfg(not(target_os = "linux"))]
 fn set_busy_poll(_fd: RawFd) {}
 
+/// Connect a TCP socket configured for low-latency market data (`TCP_NODELAY`,
+/// `SO_BUSY_POLL`, `TCP_QUICKACK`) and wrap it in [`ReadStamped`].
+pub(crate) async fn connect_read_stamped_tcp(
+    host: &str,
+    port: u16,
+) -> io::Result<(ReadStamped<TcpStream>, ReceiveClock)> {
+    let socket = TcpStream::connect((host, port)).await?;
+    // A recorder writes only subscribes and pongs; send them at once.
+    socket.set_nodelay(true)?;
+    set_busy_poll(socket.as_raw_fd());
+    let last_read_ns = Arc::new(AtomicI64::new(now_ns()));
+    let buffered_only = Arc::new(AtomicBool::new(false));
+    let stream = ReadStamped {
+        inner: socket,
+        last_read_ns: Arc::clone(&last_read_ns),
+        buffered_only: Arc::clone(&buffered_only),
+        unacked: false,
+    };
+    Ok((
+        stream,
+        ReceiveClock {
+            last_read_ns,
+            buffered_only,
+        },
+    ))
+}
+
 /// Connect a recorder's websocket, with a [`WEBSOCKET_READ_BUFFER_BYTES`]
 /// read buffer, and return the clock its messages are stamped with. Every
 /// recorder connects through this.
@@ -277,27 +304,10 @@ where
             _ => None,
         })
         .ok_or(WsError::Url(UrlError::UnsupportedUrlScheme))?;
-    let socket = TcpStream::connect((host, port)).await?;
-    // A recorder writes only subscribes and pongs; send them at once.
-    socket.set_nodelay(true)?;
-    set_busy_poll(socket.as_raw_fd());
-    let last_read_ns = Arc::new(AtomicI64::new(now_ns()));
-    let buffered_only = Arc::new(AtomicBool::new(false));
-    let stream = ReadStamped {
-        inner: socket,
-        last_read_ns: Arc::clone(&last_read_ns),
-        buffered_only: Arc::clone(&buffered_only),
-        unacked: false,
-    };
+    let (stream, clock) = connect_read_stamped_tcp(host, port).await?;
     let config = WebSocketConfig::default().read_buffer_size(WEBSOCKET_READ_BUFFER_BYTES);
     let (ws, _) = client_async_tls_with_config(request, stream, Some(config), None).await?;
-    Ok((
-        ws,
-        ReceiveClock {
-            last_read_ns,
-            buffered_only,
-        },
-    ))
+    Ok((ws, clock))
 }
 
 /// Default time a recorder websocket may go without any inbound frame before
@@ -316,13 +326,18 @@ pub(crate) fn skip_interval(period: std::time::Duration) -> tokio::time::Interva
 /// Handle `first_message` and drain every additional frame already buffered in
 /// `ws` before returning, answering pings and passing each text/UTF-8-binary
 /// payload to `on_text`.
-pub(crate) async fn drain_ready_frames(
-    ws: &mut RecorderWebSocket,
+pub(crate) async fn drain_ready_frames<S>(
+    ws: &mut S,
     receive_clock: &ReceiveClock,
     first_message: Option<Result<Message, WsError>>,
     venue: &str,
     mut on_text: impl FnMut(&str, i64) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    S: Stream<Item = Result<Message, WsError>>
+        + futures_util::Sink<Message, Error = WsError>
+        + Unpin,
+{
     use anyhow::{Context, bail};
     use futures_util::SinkExt;
 

@@ -46,6 +46,10 @@ use std::collections::BTreeMap;
 /// - **Polymarket:** book updates (`price_change` and post-trade `book`) lead
 ///   `last_trade_price` whose `timestamp` reflects its later publish time (~24 ms
 ///   after match), so receive time is the common clock.
+/// - **Predict.fun:** `predictOrderbook/{marketId}` carries millisecond
+///   `updateTimestampMs` (measured 11-205 ms delivery delay, p50 46 ms, p95 84 ms
+///   on live BTC 5m recordings) with no separate public trade stream; deferred
+///   until multi-hour live recordings characterize clock stability.
 /// - **On chain and HelloTrade:** replay carries no venue time.
 /// - **Pyth Pro:** a price feed, not a venue to trade on; its venue time is
 ///   when publishers last moved the price, which lags its tick time by the
@@ -88,6 +92,7 @@ pub fn supports_venue_time(instrument: &InstrumentId) -> bool {
         | SourceExchange::Kuru
         | SourceExchange::Kuru2
         | SourceExchange::Polymarket
+        | SourceExchange::Predict
         | SourceExchange::Qfex
         | SourceExchange::Crystal
         | SourceExchange::Univ3
@@ -201,6 +206,7 @@ mod tests {
             "HELLOTRADE.BTCUSDCP",
             "AFPERPS.BTCUSDCP",
             "POLYMARKET.FED-JAN-2027_YES_01234567",
+            "PREDICT.BTC-UPDOWN-5M-1797692400_UP_A1B2C3D4",
             "KURU2.MONUSDC",
             "CRYSTAL.MONUSDC",
             "UNIV4.ETHUSDC",

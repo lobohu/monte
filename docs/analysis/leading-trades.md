@@ -39,7 +39,8 @@ refresh immediately from the cleaned `Feed`.
   `GATE` (see [Gate](../venues/market-data/gate.md#trades-and-book-alignment)),
   `HYPERLIQUID`, `KUCOIN` (see
   [KuCoin](../venues/market-data/kucoin.md#trades-and-book-alignment)),
-  `POLYMARKET` (see [Polymarket](#polymarket)), `TRAVIX` (unmeasured pending live
+  `POLYMARKET` (see [Polymarket](#polymarket)), `PREDICT` (no standalone public
+  trade stream on `wss://ws.predict.fun/ws`), `TRAVIX` (unmeasured pending live
   production volume), and `UPBIT` (see [Upbit](#upbit)), where the observed
   relationship is less consistently a clean leading-trade pattern (or the book
   already leads trades, risking double-subtraction).
