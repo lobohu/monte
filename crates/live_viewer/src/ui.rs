@@ -49,6 +49,8 @@ try {
     ),
     file_part!("ui/body.html"),
     Part::Markup("<script>\n"),
+    file_part!("ui/i18n.js"),
+    Part::Markup("\n\n"),
     file_part!("../../../apps/live-viewer/market-filters.js"),
     Part::Markup("\n\n"),
     file_part!("ui/strategy_chart.js"),

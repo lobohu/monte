@@ -356,6 +356,18 @@ fn the_page_from_source_matches_the_embedded_page() {
 }
 
 #[test]
+fn embedded_page_includes_i18n_module_and_language_toggle() {
+    assert!(INDEX_HTML.contains(r#"id="lang-toggle""#));
+    assert!(INDEX_HTML.contains("window.MonteI18n"));
+    assert!(INDEX_HTML.contains("live-viewer-lang"));
+    assert!(INDEX_HTML.contains(r#"data-i18n="header.readOnly" class="read-only-tag" hidden"#));
+    let i18n_pos = INDEX_HTML.find("window.MonteI18n").unwrap();
+    let filters_pos = INDEX_HTML.find("window.MarketFilters =").unwrap();
+    let viewer_pos = INDEX_HTML.find("const strategyFilters =").unwrap();
+    assert!(i18n_pos < filters_pos && filters_pos < viewer_pos);
+}
+
+#[test]
 fn a_read_only_viewer_refuses_strategy_control() {
     let config = ViewerConfig {
         read_only: true,

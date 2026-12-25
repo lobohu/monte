@@ -48,6 +48,35 @@ window.MarketFilters = class MarketFilters {
     });
     window.addEventListener("popstate", () => { this.readUrl(); this.render(); });
     window.addEventListener("resize", () => this.position());
+    this.applyI18n();
+  }
+
+  static t(key, fallback, params) {
+    return typeof window !== "undefined" && window.MonteI18n ? window.MonteI18n.t(key, params) : fallback;
+  }
+
+  applyI18n() {
+    const t = window.MarketFilters.t;
+    const container = this.root.querySelector(".market-filters");
+    if (container) container.setAttribute("aria-label", t("marketFilters.aria", "Market filters"));
+    for (const filter of this.root.querySelectorAll("[data-filter]")) {
+      const key = filter.dataset.filter;
+      const isEx = key === "exchange";
+      const clearBtn = filter.querySelector("[data-clear]");
+      if (clearBtn) clearBtn.setAttribute("aria-label", t(isEx ? "marketFilters.clearExchange" : "marketFilters.clearFamily", `Clear ${key}`));
+      const search = filter.querySelector("input[type=search]");
+      if (search) {
+        const searchLabel = t(isEx ? "marketFilters.searchExchange" : "marketFilters.searchFamily", `Search ${isEx ? "exchanges" : "product families"}`);
+        search.setAttribute("aria-label", searchLabel);
+        search.placeholder = searchLabel;
+      }
+      const noneBtn = filter.querySelector('[data-bulk="none"]');
+      if (noneBtn) noneBtn.textContent = t("marketFilters.deselectAll", "Deselect All");
+      const allBtn = filter.querySelector('[data-bulk="all"]');
+      if (allBtn) allBtn.textContent = t("marketFilters.selectAll", "Select All");
+    }
+    const resetBtn = this.root.querySelector("[data-reset]");
+    if (resetBtn) resetBtn.textContent = t("marketFilters.reset", "Reset");
     this.render();
   }
 
@@ -150,18 +179,31 @@ window.MarketFilters = class MarketFilters {
     }
   }
 
+  displayValue(key, value) {
+    return key === "family" && value === "Other"
+      ? window.MarketFilters.t("marketFilters.otherFamily", "Other")
+      : value;
+  }
+
   renderOptions(filter) {
     const key = filter.dataset.filter;
     const search = filter.querySelector("input[type=search]").value.toLowerCase();
-    const rows = this.options(key).filter(item => item.value.toLowerCase().includes(search));
+    const rows = this.options(key).filter(item =>
+      item.value.toLowerCase().includes(search) || this.displayValue(key, item.value).toLowerCase().includes(search));
     const focused = document.activeElement;
     const focusValue = filter.contains(focused) ? focused.dataset.value : undefined;
     const focusOnly = filter.contains(focused) ? focused.dataset.only : undefined;
     const escape = window.MarketFilters.escape;
-    filter.querySelector(".filter-options").innerHTML = rows.map(({ value, count }) => `<div class="filter-option">
-      <label><input type="checkbox" data-value="${escape(value)}" ${this.selected[key].has(value) ? "checked" : ""}><span>${escape(value)}</span><span class="filter-count">${count}</span></label>
-      <button type="button" data-only="${escape(value)}" aria-label="Only ${escape(value)}">Only</button>
-    </div>`).join("") || '<div class="filter-no-matches">No matches</div>';
+    const t = window.MarketFilters.t;
+    const onlyLabel = escape(t("marketFilters.only", "Only"));
+    filter.querySelector(".filter-options").innerHTML = rows.map(({ value, count }) => {
+      const display = this.displayValue(key, value);
+      const onlyAria = t("marketFilters.onlyAria", `Only ${display}`, { value: display });
+      return `<div class="filter-option">
+      <label><input type="checkbox" data-value="${escape(value)}" ${this.selected[key].has(value) ? "checked" : ""}><span>${escape(display)}</span><span class="filter-count">${count}</span></label>
+      <button type="button" data-only="${escape(value)}" aria-label="${escape(onlyAria)}">${onlyLabel}</button>
+    </div>`;
+    }).join("") || `<div class="filter-no-matches">${escape(t("marketFilters.noMatches", "No matches"))}</div>`;
     if (focusValue !== undefined || focusOnly !== undefined) {
       [...filter.querySelectorAll('[data-value], [data-only]')].find(element =>
         focusValue !== undefined ? element.dataset.value === focusValue : element.dataset.only === focusOnly
@@ -170,12 +212,21 @@ window.MarketFilters = class MarketFilters {
   }
 
   render() {
+    const t = window.MarketFilters.t;
     for (const filter of this.root.querySelectorAll("[data-filter]")) {
       const key = filter.dataset.filter;
+      const isEx = key === "exchange";
       const selected = [...this.selected[key]];
-      const plural = key === "exchange" ? "exchanges" : "product families";
-      filter.querySelector("[data-toggle]").textContent = `${selected.length === 0 ? `All ${plural}` : selected.length === 1 ? selected[0] : `${selected.length} ${plural}`} ▾`;
-      filter.querySelector("[data-toggle]").setAttribute("aria-label", `${key === "exchange" ? "Exchange" : "Product family"}: ${selected.join(", ") || "all"}`);
+      const plural = isEx ? "exchanges" : "product families";
+      const summary = selected.length === 0
+        ? t(isEx ? "marketFilters.allExchanges" : "marketFilters.allFamilies", `All ${plural}`)
+        : selected.length === 1
+          ? this.displayValue(key, selected[0])
+          : t(isEx ? "marketFilters.countExchanges" : "marketFilters.countFamilies", `${selected.length} ${plural}`, { count: selected.length });
+      const label = t(isEx ? "marketFilters.exchange" : "marketFilters.family", isEx ? "Exchange" : "Product family");
+      const selectedList = selected.map(v => this.displayValue(key, v)).join(", ") || t("marketFilters.all", "all");
+      filter.querySelector("[data-toggle]").textContent = `${summary} ▾`;
+      filter.querySelector("[data-toggle]").setAttribute("aria-label", `${label}: ${selectedList}`);
       filter.querySelector("[data-clear]").hidden = !selected.length;
       filter.querySelector(".filter-trigger").classList.toggle("active", !!selected.length);
       this.renderOptions(filter);

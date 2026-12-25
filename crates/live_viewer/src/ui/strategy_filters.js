@@ -50,6 +50,50 @@ window.StrategyFilters = class StrategyFilters {
     });
     window.addEventListener("popstate", () => { this.readUrl(); this.render(); this.onChange(); });
     window.addEventListener("resize", () => this.position());
+    this.applyI18n();
+  }
+
+  static t(key, fallback, params) {
+    return typeof window !== "undefined" && window.MonteI18n ? window.MonteI18n.t(key, params) : fallback;
+  }
+
+  applyI18n() {
+    const t = window.StrategyFilters.t;
+    const container = this.root.querySelector(".market-filters");
+    if (container) container.setAttribute("aria-label", t("strategyFilters.aria", "Strategy filters"));
+    const viewSwitch = this.root.querySelector(".strategy-view-switch");
+    if (viewSwitch) viewSwitch.setAttribute("aria-label", t("strategyFilters.showAria", "Show strategies"));
+    const viewLabels = {
+      all: t("strategyFilters.viewAll", "All"),
+      online: t("strategyFilters.viewOnline", "Online"),
+      running: t("strategyFilters.viewRunning", "Running"),
+    };
+    for (const radio of this.root.querySelectorAll('input[name="strategy-view"]')) {
+      const span = radio.nextElementSibling;
+      if (span && Object.prototype.hasOwnProperty.call(viewLabels, radio.value)) {
+        span.textContent = viewLabels[radio.value];
+      }
+    }
+    for (const filter of this.root.querySelectorAll("[data-filter]")) {
+      const key = filter.dataset.filter;
+      const label = key === "instrument"
+        ? t("strategyFilters.labelInstrument", window.StrategyFilters.labels[key])
+        : window.StrategyFilters.labels[key];
+      const clearBtn = filter.querySelector("[data-clear]");
+      if (clearBtn) clearBtn.setAttribute("aria-label", t("strategyFilters.clear", `Clear ${key}`, { label: label.toLowerCase() }));
+      const search = filter.querySelector("input[type=search]");
+      if (search) {
+        const searchLabel = t("strategyFilters.search", `Search ${window.StrategyFilters.labels[key].toLowerCase()}`, { label: label.toLowerCase() });
+        search.setAttribute("aria-label", searchLabel);
+        search.placeholder = searchLabel;
+      }
+      const noneBtn = filter.querySelector('[data-bulk="none"]');
+      if (noneBtn) noneBtn.textContent = t("strategyFilters.deselectAll", "Deselect All");
+      const allBtn = filter.querySelector('[data-bulk="all"]');
+      if (allBtn) allBtn.textContent = t("strategyFilters.selectAll", "Select All");
+    }
+    const resetBtn = this.root.querySelector("[data-reset]");
+    if (resetBtn) resetBtn.textContent = t("strategyFilters.reset", "Reset");
     this.render();
   }
 
@@ -159,10 +203,15 @@ window.StrategyFilters = class StrategyFilters {
     const focusValue = filter.contains(focused) ? focused.dataset.value : undefined;
     const focusOnly = filter.contains(focused) ? focused.dataset.only : undefined;
     const escape = window.MarketFilters.escape;
-    filter.querySelector(".filter-options").innerHTML = rows.map(({ value, count }) => `<div class="filter-option">
+    const t = window.StrategyFilters.t;
+    const onlyLabel = escape(t("strategyFilters.only", "Only"));
+    filter.querySelector(".filter-options").innerHTML = rows.map(({ value, count }) => {
+      const onlyAria = t("strategyFilters.onlyAria", `Only ${value}`, { value });
+      return `<div class="filter-option">
       <label><input type="checkbox" data-value="${escape(value)}" ${(this.selected[key] === null || this.selected[key].has(value)) ? "checked" : ""}><span>${escape(value)}</span><span class="filter-count">${count}</span></label>
-      <button type="button" data-only="${escape(value)}" aria-label="Only ${escape(value)}">Only</button>
-    </div>`).join("") || '<div class="filter-no-matches">No matches</div>';
+      <button type="button" data-only="${escape(value)}" aria-label="${escape(onlyAria)}">${onlyLabel}</button>
+    </div>`;
+    }).join("") || `<div class="filter-no-matches">${escape(t("strategyFilters.noMatches", "No matches"))}</div>`;
     if (focusValue !== undefined || focusOnly !== undefined) {
       [...filter.querySelectorAll('[data-value], [data-only]')].find(element =>
         focusValue !== undefined ? element.dataset.value === focusValue : element.dataset.only === focusOnly
@@ -174,13 +223,16 @@ window.StrategyFilters = class StrategyFilters {
     for (const radio of this.root.querySelectorAll('input[name="strategy-view"]')) {
       radio.checked = radio.value === this.view;
     }
+    const t = window.StrategyFilters.t;
     for (const filter of this.root.querySelectorAll("[data-filter]")) {
       const key = filter.dataset.filter;
       const selected = this.selected[key];
-      const label = window.StrategyFilters.labels[key];
+      const label = key === "instrument"
+        ? t("strategyFilters.labelInstrument", window.StrategyFilters.labels[key])
+        : window.StrategyFilters.labels[key];
       const values = selected === null ? [] : [...selected];
-      const summary = selected === null ? "All"
-        : values.length === 1 ? values[0] : `${values.length} selected`;
+      const summary = selected === null ? t("strategyFilters.all", "All")
+        : values.length === 1 ? values[0] : t("strategyFilters.selectedCount", `${values.length} selected`, { count: values.length });
       filter.querySelector("[data-toggle]").textContent = `${label}: ${summary} ▾`;
       filter.querySelector("[data-toggle]").setAttribute("aria-label", `${label}: ${summary}`);
       filter.querySelector("[data-clear]").hidden = selected === null;

@@ -117,7 +117,12 @@ const els = {
   statusText: document.getElementById("status-text"),
   statusDot: document.getElementById("status-dot"),
   themeToggle: document.getElementById("theme-toggle"),
+  langToggle: document.getElementById("lang-toggle"),
 };
+
+function tr(key, fallback, params) {
+  return typeof window !== "undefined" && window.MonteI18n ? window.MonteI18n.t(key, params) : fallback;
+}
 
 const marketFilters = els.available ? new window.MarketFilters(els.available) : null;
 const strategyFilters = new window.StrategyFilters(document.getElementById("strategy-filters"),
@@ -125,7 +130,9 @@ const strategyFilters = new window.StrategyFilters(document.getElementById("stra
 
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
-  const label = `Switch to ${theme === "dark" ? "light" : "dark"} mode`;
+  const label = theme === "dark"
+    ? tr("header.switchToLight", "Switch to light mode")
+    : tr("header.switchToDark", "Switch to dark mode");
   els.themeToggle.setAttribute("aria-label", label);
   els.themeToggle.title = label;
   try { localStorage.setItem("live-viewer-theme", theme); } catch (_) {}
@@ -147,10 +154,17 @@ window.setInterval(() => {
 els.strategiesPanel.open = new URLSearchParams(window.location.search).get(URL_PARAM_STRATEGIES) !== "collapsed";
 function updateStrategiesTooltip() {
   els.strategiesPanel.querySelector("summary").title = els.strategiesPanel.open
-    ? "Collapse strategies" : "Expand strategies";
+    ? tr("strategies.collapse", "Collapse strategies")
+    : tr("strategies.expand", "Expand strategies");
 }
 updateStrategiesTooltip();
 const marketsPanel = document.getElementById("markets-panel");
+function updateMarketsTooltip() {
+  marketsPanel.querySelector("summary").title = marketsPanel.open
+    ? tr("ladders.collapse", "Collapse ladders")
+    : tr("ladders.expand", "Expand ladders");
+}
+updateMarketsTooltip();
 for (const panel of [els.strategiesPanel, marketsPanel]) {
   panel.querySelector("summary").addEventListener("mousedown", event => {
     // Repeated toggles should not select words or paragraphs; dragging still can.
@@ -158,9 +172,28 @@ for (const panel of [els.strategiesPanel, marketsPanel]) {
   });
 }
 marketsPanel.addEventListener("toggle", () => {
-  marketsPanel.querySelector("summary").title = marketsPanel.open
-    ? "Collapse ladders" : "Expand ladders";
+  updateMarketsTooltip();
 });
+
+if (typeof window !== "undefined" && window.MonteI18n && els.langToggle) {
+  els.langToggle.addEventListener("click", () => {
+    window.MonteI18n.toggleLang();
+    window.MonteI18n.applyDom(document);
+    applyTheme(document.documentElement.dataset.theme === "light" ? "light" : "dark");
+    updateStrategiesTooltip();
+    updateMarketsTooltip();
+    strategyFilters.applyI18n();
+    if (marketFilters) marketFilters.applyI18n();
+    renderedInstrumentKey = "";
+    emptyLaddersRendered = false;
+    renderStatus();
+    if (els.strategiesPanel.open) renderStrategyPanel({ force: true });
+    renderAvailable();
+    renderLadders();
+    renderLog();
+    renderChartPanel();
+  });
+}
 els.strategiesPanel.addEventListener("toggle", () => {
   updateStrategiesTooltip();
   syncUrlParams();
@@ -292,11 +325,12 @@ function renderInstrumentOptions() {
   const key = JSON.stringify([query, instruments, selected]);
   if (key === renderedInstrumentKey) return;
   renderedInstrumentKey = key;
+  const alreadyOpenTitle = escapeHtml(tr("ladders.alreadyOpen", "Already open"));
   els.options.innerHTML = instruments.map(instrument => {
     const isSelected = ladders.has(instrument);
     const isHighlighted = !isSelected && instrument === onlyMatch;
-    return `<button type="button" class="instrument-option${isSelected ? " is-selected" : ""}${isHighlighted ? " is-highlighted" : ""}" data-instrument="${escapeHtml(instrument)}"${isSelected ? ' title="Already open"' : ""}><span>${escapeHtml(instrument)}</span>${isSelected ? '<span class="instrument-option-check" aria-hidden="true">✓</span>' : ""}</button>`;
-  }).join("") || '<div class="filter-no-matches">No matching instruments</div>';
+    return `<button type="button" class="instrument-option${isSelected ? " is-selected" : ""}${isHighlighted ? " is-highlighted" : ""}" data-instrument="${escapeHtml(instrument)}"${isSelected ? ` title="${alreadyOpenTitle}"` : ""}><span>${escapeHtml(instrument)}</span>${isSelected ? '<span class="instrument-option-check" aria-hidden="true">✓</span>' : ""}</button>`;
+  }).join("") || `<div class="filter-no-matches">${escapeHtml(tr("ladders.noMatchingInstruments", "No matching instruments"))}</div>`;
 }
 
 function positionInstrumentMenu() {
@@ -434,7 +468,7 @@ els.strategyPanel.addEventListener("click", event => {
   if (action === "set-drawdown") {
     const params = drawdownParamsFromDraft(draft);
     if (!params) {
-      window.alert("Enter a number in both drawdown fields; 0 turns a limit off.");
+      window.alert(typeof window !== "undefined" && window.MonteI18n ? window.MonteI18n.t("alert.drawdownInvalid") : "Enter a number in both drawdown fields; 0 turns a limit off.");
       return;
     }
     sendStrategyControl(strategyId, { command: "set_drawdown_params", ...params });
@@ -805,7 +839,7 @@ function renderStrategyPanel({ force = false } = {}) {
   renderStrategySortHeaders();
   els.strategyPanel.innerHTML = items.length > 0
     ? items.map(renderStrategyRow).join("")
-    : `<tr class="empty-row"><td colspan="${STRATEGY_GRID_COLUMNS}">${strategies.size ? "No strategies match these filters" : "No strategy has published status yet"}</td></tr>`;
+    : `<tr class="empty-row"><td colspan="${STRATEGY_GRID_COLUMNS}">${escapeHtml(strategies.size ? tr("strategies.emptyFiltered", "No strategies match these filters") : tr("strategies.emptyNone", "No strategy has published status yet"))}</td></tr>`;
 }
 
 function strategyPanelHasActiveControl() {
@@ -937,7 +971,7 @@ function renderStrategyRow(strategy) {
   const pnlClass = !Number.isFinite(pnl) || pnl === 0 ? "" : pnl > 0 ? " pnl-positive" : " pnl-negative";
   const fairValue = strategy.pnl_mark_valid
     ? escapeHtml(formatMaybeNumber(strategy.fair_value))
-    : `<span class="muted" title="PnL mark invalid">invalid</span>`;
+    : `<span class="muted" title="${escapeHtml(tr("strategy.pnlMarkInvalid", "PnL mark invalid"))}">${escapeHtml(tr("common.invalid", "invalid"))}</span>`;
   // Staleness and gaps always hold the strategy. Only required books
   // can hold it while crossed or unseeded. Older publishers require all books.
   const requiredBooks = (strategy.feeds || []).filter(feed => feed.requires_book !== false);
@@ -949,38 +983,45 @@ function renderStrategyRow(strategy) {
     .map(feed => feed.instrument);
   const feedsBadge = strategy.feeds_valid === false
     ? crossedFeeds.length > 0
-      ? `<span class="mode-badge warn" title="Best bid above best ask on ${escapeHtml(crossedFeeds.join(", "))}; orders cancelled until it uncrosses">crossed</span>`
+      ? `<span class="mode-badge warn" title="${escapeHtml(tr("feed.crossedTitle", `Best bid above best ask on ${crossedFeeds.join(", ")}; orders cancelled until it uncrosses`, { feeds: crossedFeeds.join(", ") }))}">${escapeHtml(tr("feed.crossed", "crossed"))}</span>`
       : staleFeeds.length > 0
-      ? `<span class="mode-badge warn" title="Data arriving too old on ${escapeHtml(staleFeeds.join(", "))}; orders cancelled until it is fresh">stale</span>`
+      ? `<span class="mode-badge warn" title="${escapeHtml(tr("feed.staleTitle", `Data arriving too old on ${staleFeeds.join(", ")}; orders cancelled until it is fresh`, { feeds: staleFeeds.join(", ") }))}">${escapeHtml(tr("feed.stale", "stale"))}</span>`
       : gappedFeeds.length > 0
-      ? `<span class="mode-badge warn" title="Messages lost on the way from the recorder on ${escapeHtml(gappedFeeds.join(", "))}; orders cancelled until the hold runs out">gapped</span>`
-      : `<span class="mode-badge warn" title="Waiting for a snapshot on ${escapeHtml(unseededFeeds.join(", ") || "a feed")}">unseeded</span>`
+      ? `<span class="mode-badge warn" title="${escapeHtml(tr("feed.gappedTitle", `Messages lost on the way from the recorder on ${gappedFeeds.join(", ")}; orders cancelled until the hold runs out`, { feeds: gappedFeeds.join(", ") }))}">${escapeHtml(tr("feed.gapped", "gapped"))}</span>`
+      : `<span class="mode-badge warn" title="${escapeHtml(tr("feed.unseededTitle", `Waiting for a snapshot on ${unseededFeeds.join(", ") || tr("feed.aFeed", "a feed")}`, { feeds: unseededFeeds.join(", ") || tr("feed.aFeed", "a feed") }))}">${escapeHtml(tr("feed.unseeded", "unseeded"))}</span>`
     : "";
+  const i18n = typeof window !== "undefined" ? window.MonteI18n : null;
+  const telemetryDisplay = i18n ? i18n.translateTelemetry(telemetry.label) : telemetry.label;
+  const modeDisplay = mode => (i18n ? i18n.translateMode(mode) : (mode === "ReducePosition" ? "Reduce" : mode));
+  const detailsLabel = escapeHtml(tr("action.details", "Details"));
+  const ladderLabel = escapeHtml(tr("action.ladder", "Ladder"));
+  const chartLabel = escapeHtml(tr("action.chart", "Chart"));
+  const logLabel = escapeHtml(tr("action.log", "Log"));
   const row = `<tr class="strategy-row${logSelected ? " selected-log" : ""}">
     <td class="col-strategy">
       <div class="strategy-identity">
         <span class="strategy-title" title="${id}">${escapeHtml(strategyDisplayName(strategy.strategy_id))}</span>
       </div>
     </td>
-    <td><span class="telemetry-badge ${telemetry.className}" title="${escapeHtml(telemetry.title)}">${escapeHtml(telemetry.label)}</span></td>
+    <td><span class="telemetry-badge ${telemetry.className}" title="${escapeHtml(telemetry.title)}">${escapeHtml(telemetryDisplay)}</span></td>
     <td class="col-state">
       <div class="strategy-identity">
-        <span class="mode-badge${strategy.mode === "Stopped" ? " stopped" : ""}">${escapeHtml(strategy.mode === "ReducePosition" ? "Reduce" : strategy.mode)}</span>
+        <span class="mode-badge${strategy.mode === "Stopped" ? " stopped" : ""}">${escapeHtml(modeDisplay(strategy.mode))}</span>
         ${feedsBadge}
       </div>
     </td>
     <td class="col-controls">
       <div class="strategy-row-controls">
-        <select data-strategy-id="${id}" data-strategy-control="mode" aria-label="Mode"${viewerReadOnly ? ' disabled title="Run mode cannot be changed in read-only mode"' : busy}>
-          ${["Normal", "ReducePosition", "Stopped"].map(mode => `<option value="${mode}"${draft.mode === mode ? " selected" : ""}>${mode === "ReducePosition" ? "Reduce" : mode}</option>`).join("")}
+        <select data-strategy-id="${id}" data-strategy-control="mode" aria-label="${escapeHtml(tr("strategy.modeAria", "Mode"))}"${viewerReadOnly ? ` disabled title="${escapeHtml(tr("strategy.modeReadOnlyTitle", "Run mode cannot be changed in read-only mode"))}"` : busy}>
+          ${["Normal", "ReducePosition", "Stopped"].map(mode => `<option value="${mode}"${draft.mode === mode ? " selected" : ""}>${escapeHtml(modeDisplay(mode))}</option>`).join("")}
         </select>
-        <button type="button" class="${detailsOpen ? "active" : ""}" data-strategy-id="${id}" data-strategy-action="details" aria-label="Details" title="Details" aria-expanded="${detailsOpen}"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle cx="12" cy="7" r="1" fill="currentColor" stroke="none"/></svg></button>
-        <button type="button" class="${laddersVisible ? "active" : ""}" aria-label="Ladder" aria-pressed="${laddersVisible}" data-strategy-id="${id}" data-strategy-action="ladder" title="Ladder"${instruments.length > 0 ? "" : " disabled"}><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24"><path fill="var(--ask)" d="M13 2h9v2h-9zM13 6h7v2h-7zM13 10h5v2h-5z"/><path fill="var(--bid)" d="M6 13h5v2H6zM4 17h7v2H4zM2 21h9v2H2z"/></svg></button>
-        <button type="button" class="${strategy.strategy_id === chartStrategyId ? "active" : ""}" aria-label="Chart" aria-pressed="${strategy.strategy_id === chartStrategyId}" data-strategy-id="${id}" data-strategy-action="chart" title="Chart"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18M6 16l5-6 4 3 6-8"/></svg></button>
+        <button type="button" class="${detailsOpen ? "active" : ""}" data-strategy-id="${id}" data-strategy-action="details" aria-label="${detailsLabel}" title="${detailsLabel}" aria-expanded="${detailsOpen}"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><circle cx="12" cy="7" r="1" fill="currentColor" stroke="none"/></svg></button>
+        <button type="button" class="${laddersVisible ? "active" : ""}" aria-label="${ladderLabel}" aria-pressed="${laddersVisible}" data-strategy-id="${id}" data-strategy-action="ladder" title="${ladderLabel}"${instruments.length > 0 ? "" : " disabled"}><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24"><path fill="var(--ask)" d="M13 2h9v2h-9zM13 6h7v2h-7zM13 10h5v2h-5z"/><path fill="var(--bid)" d="M6 13h5v2H6zM4 17h7v2H4zM2 21h9v2H2z"/></svg></button>
+        <button type="button" class="${strategy.strategy_id === chartStrategyId ? "active" : ""}" aria-label="${chartLabel}" aria-pressed="${strategy.strategy_id === chartStrategyId}" data-strategy-id="${id}" data-strategy-action="chart" title="${chartLabel}"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18M6 16l5-6 4 3 6-8"/></svg></button>
       </div>
     </td>
     <td class="col-log">
-      <button type="button" class="${logSelected ? "active" : ""}" aria-label="Log" aria-pressed="${logSelected}" title="Log" data-strategy-id="${id}" data-strategy-action="log"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h7"/></svg></button>
+      <button type="button" class="${logSelected ? "active" : ""}" aria-label="${logLabel}" aria-pressed="${logSelected}" title="${logLabel}" data-strategy-id="${id}" data-strategy-action="log"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h7"/></svg></button>
     </td>
     <td class="col-instruments">${instruments.map(instrument => `<div>${escapeHtml(instrument)}</div>`).join("")}</td>
     <td class="num${pnlClass}">${escapeHtml(finiteOrNull(strategy.pnl)?.toFixed(2) ?? "")}</td>
@@ -1051,67 +1092,80 @@ function renderWalletRisk(strategy) {
 
 function renderWallet(wallet) {
   if (!wallet || !/^0x[0-9a-fA-F]{40}$/.test(wallet.address || "")) {
-    return '<div class="wallet-risk muted">Wallet information unavailable</div>';
+    return `<div class="wallet-risk muted">${escapeHtml(tr("wallet.unavailableInfo", "Wallet information unavailable"))}</div>`;
   }
   const sampled = Number(wallet.updated_unix_ms);
   const stale = !sampled || currentViewerUnixMs() - sampled > 90000;
   const unavailable = Boolean(wallet.error) || stale;
+  const unavailLabel = escapeHtml(tr("wallet.unavailable", "unavailable"));
   const balances = (wallet.balances || []).map(balance => `<div class="metric">
     <span class="metric-label">${escapeHtml(balance.asset)} · ${escapeHtml(balance.kind)}</span>
-    <span class="metric-value">${unavailable ? "unavailable" : escapeHtml(balance.amount)}</span>
+    <span class="metric-value">${unavailable ? unavailLabel : escapeHtml(balance.amount)}</span>
   </div>`).join("");
+  const updateText = unavailable
+    ? (sampled
+      ? tr("wallet.balancesUnavailableLast", `Balances unavailable · last update ${new Date(sampled).toISOString()}`, { iso: new Date(sampled).toISOString() })
+      : wallet.error
+        ? tr("wallet.balancesUnavailable", "Balances unavailable")
+        : tr("wallet.waiting", "Waiting for balances"))
+    : tr("wallet.updatedUtc", `Updated ${new Date(sampled).toISOString().slice(11, 19)} UTC`, { time: new Date(sampled).toISOString().slice(11, 19) });
   return `<div class="wallet-risk">
-    <div class="metric"><span class="metric-label">Wallet${wallet.instrument ? " · " + escapeHtml(wallet.instrument) : ""}</span>
+    <div class="metric"><span class="metric-label">${escapeHtml(tr("wallet.label", "Wallet"))}${wallet.instrument ? " · " + escapeHtml(wallet.instrument) : ""}</span>
       <a class="wallet-address" href="https://monadscan.com/address/${wallet.address}" target="_blank" rel="noopener noreferrer">${wallet.address}</a>
     </div>
     ${balances}
     ${wallet.deposit_value ? `<div class="metric">
-      <span class="metric-label">Deposit value (${escapeHtml(wallet.deposit_value.currency)})</span>
-      <span class="metric-value">${unavailable || !Number.isFinite(wallet.deposit_value.amount) ? "unavailable" : escapeHtml(formatMaybeNumber(wallet.deposit_value.amount))}</span>
+      <span class="metric-label">${escapeHtml(tr("wallet.depositValue", `Deposit value (${wallet.deposit_value.currency})`, { currency: wallet.deposit_value.currency }))}</span>
+      <span class="metric-value">${unavailable || !Number.isFinite(wallet.deposit_value.amount) ? unavailLabel : escapeHtml(formatMaybeNumber(wallet.deposit_value.amount))}</span>
     </div>` : ""}
     ${wallet.native_balance != null ? `<div class="metric">
-      <span class="metric-label">MON balance (gas)</span>
-      <span class="metric-value">${unavailable ? "unavailable" : escapeHtml(formatMaybeNumber(wallet.native_balance))}</span>
+      <span class="metric-label">${escapeHtml(tr("wallet.monGas", "MON balance (gas)"))}</span>
+      <span class="metric-value">${unavailable ? unavailLabel : escapeHtml(formatMaybeNumber(wallet.native_balance))}</span>
     </div>` : ""}
-    <span class="muted wallet-update">${unavailable ? (sampled ? "Balances unavailable · last update " + new Date(sampled).toISOString() : wallet.error ? "Balances unavailable" : "Waiting for balances")
-      : "Updated " + new Date(sampled).toISOString().slice(11, 19) + " UTC"}</span>
+    <span class="muted wallet-update">${escapeHtml(updateText)}</span>
   </div>`;
 }
 
 function renderStrategyDetailRow(strategy, draft, telemetry, busy) {
   const id = escapeHtml(strategy.strategy_id);
+  const invalidLabel = escapeHtml(tr("common.invalid", "invalid"));
   const actors = sortRows(strategy.actors || [], ACTOR_SORT_VALUES, actorSort).map(actor => `<tr>
     <td>${escapeHtml(actor.actor_id)}</td>
     <td>${escapeHtml(actor.instrument)}</td>
     <td>${escapeHtml(actor.valuation)}</td>
-    <td>${actor.fair_value_is_valid ? formatMaybeNumber(actor.fair_value_number) : "invalid"}</td>
+    <td>${actor.fair_value_is_valid ? formatMaybeNumber(actor.fair_value_number) : invalidLabel}</td>
   </tr>`).join("");
   return `<tr class="strategy-detail-row">
     <td colspan="${STRATEGY_GRID_COLUMNS}">
       ${renderWalletRisk(strategy)}
       <div class="strategy-risk-row">
       <div class="strategy-metrics">
-        ${metric("Seq", formatInteger(strategy.sequence))}
-        ${metric("Last Seen", telemetry.ageLabel)}
-        ${metric("High Water", formatMaybeNumber(strategy.high_water_mark))}
-        ${metric("Drawdown", formatMaybeNumber(strategy.drawdown))}
+        ${metric(tr("detail.seq", "Seq"), formatInteger(strategy.sequence))}
+        ${metric(tr("detail.lastSeen", "Last Seen"), telemetry.ageLabel)}
+        ${metric(tr("detail.highWater", "High Water"), formatMaybeNumber(strategy.high_water_mark))}
+        ${metric(tr("detail.drawdown", "Drawdown"), formatMaybeNumber(strategy.drawdown))}
       </div>
       <div class="strategy-controls">
         <div class="strategy-control">
-          <label>Drawdown Reduce</label>
+          <label>${escapeHtml(tr("detail.drawdownReduce", "Drawdown Reduce"))}</label>
           <input type="number" step="any" inputmode="decimal" value="${escapeHtml(draft.drawdown_reduce)}" data-strategy-id="${id}" data-strategy-control="drawdown_reduce">
         </div>
         <div class="strategy-control">
-          <label>Drawdown Shutdown</label>
+          <label>${escapeHtml(tr("detail.drawdownShutdown", "Drawdown Shutdown"))}</label>
           <input type="number" step="any" inputmode="decimal" value="${escapeHtml(draft.drawdown_shutdown)}" data-strategy-id="${id}" data-strategy-control="drawdown_shutdown">
         </div>
-        <button type="button" data-strategy-id="${id}" data-strategy-action="set-drawdown"${busy}>Apply</button>
-        <button type="button" data-strategy-id="${id}" data-strategy-action="reset-hwm"${busy}>Reset HWM</button>
+        <button type="button" data-strategy-id="${id}" data-strategy-action="set-drawdown"${busy}>${escapeHtml(tr("detail.apply", "Apply"))}</button>
+        <button type="button" data-strategy-id="${id}" data-strategy-action="reset-hwm"${busy}>${escapeHtml(tr("detail.resetHwm", "Reset HWM"))}</button>
       </div>
       </div>
       ${actors ? `<table class="actor-table">
-        <thead><tr>${[["actor", "Actor"], ["instrument", "Instrument"], ["valuation", "Valuation"], ["fair_value", "Fair Value"]]
-          .map(([key, label]) => `<th${sortAttributes(actorSort, key)}><button type="button" class="sort-button" data-actor-sort="${key}">${label}</button></th>`)
+        <thead><tr>${[
+          ["actor", tr("actor.actor", "Actor")],
+          ["instrument", tr("actor.instrument", "Instrument")],
+          ["valuation", tr("actor.valuation", "Valuation")],
+          ["fair_value", tr("actor.fairValue", "Fair Value")],
+        ]
+          .map(([key, label]) => `<th${sortAttributes(actorSort, key)}><button type="button" class="sort-button" data-actor-sort="${key}">${escapeHtml(label)}</button></th>`)
           .join("")}</tr></thead>
         <tbody>${actors}</tbody>
       </table>` : ""}
@@ -1140,7 +1194,9 @@ function syncStrategyLadderButtons() {
     const visible = strategyLaddersVisible(instruments);
     button.classList.toggle("active", visible);
     button.setAttribute("aria-pressed", String(visible));
-    button.title = "Ladder";
+    const ladderTitle = tr("action.ladder", "Ladder");
+    button.title = ladderTitle;
+    button.setAttribute("aria-label", ladderTitle);
   }
 }
 
@@ -1187,7 +1243,7 @@ async function loadLogHistory() {
     renderLog();
   } catch (error) {
     if (token !== logRequestToken) return;
-    els.logBody.innerHTML = `<div class="log-empty">Failed to load log: ${escapeHtml(String(error))}</div>`;
+    els.logBody.innerHTML = `<div class="log-empty">${escapeHtml(tr("log.failed", `Failed to load log: ${String(error)}`, { error: String(error) }))}</div>`;
   }
 }
 
@@ -1224,7 +1280,7 @@ async function loadChartHistory() {
     renderChartPanel();
   } catch (error) {
     if (token !== chartRequestToken) return;
-    els.chartBody.innerHTML = `<div class="chart-empty">Failed to load history: ${escapeHtml(String(error))}</div>`;
+    els.chartBody.innerHTML = `<div class="chart-empty">${escapeHtml(tr("chart.failed", `Failed to load history: ${String(error)}`, { error: String(error) }))}</div>`;
   }
 }
 
@@ -1296,15 +1352,16 @@ function renderChartPanel() {
     els.chartBody.innerHTML = "";
     return;
   }
-  els.chartTitle.textContent = `${strategyDisplayName(chartStrategyId)} · this run`;
+  const stratName = strategyDisplayName(chartStrategyId);
+  els.chartTitle.textContent = tr("chart.thisRun", `${stratName} · this run`, { name: stratName });
   if (!chartHistory) {
-    els.chartBody.innerHTML = `<div class="chart-empty">Loading history…</div>`;
+    els.chartBody.innerHTML = `<div class="chart-empty">${escapeHtml(tr("chart.loading", "Loading history…"))}</div>`;
     return;
   }
   const points = chartPoints();
   if (points.length < 2) {
     const seconds = Math.round(Number(chartHistory.sample_interval_ms || 5000) / 1000);
-    els.chartBody.innerHTML = `<div class="chart-empty">Collecting data: the viewer keeps a point every ${seconds}s of this run.</div>`;
+    els.chartBody.innerHTML = `<div class="chart-empty">${escapeHtml(tr("chart.collecting", `Collecting data: the viewer keeps a point every ${seconds}s of this run.`, { seconds }))}</div>`;
     return;
   }
   const width = Math.max(320, els.chartBody.clientWidth - 24);
@@ -1317,7 +1374,7 @@ function renderChartPanel() {
     xDomain,
     chart: "pnl",
     series: [{ className: "chart-pnl", values: chartValues(points, point => point.pnl) }],
-    ariaLabel: "PnL over this run",
+    ariaLabel: escapeHtml(tr("chart.pnlAria", "PnL over this run")),
   });
   const markoutSvg = horizons.length > 0
     ? renderLineChartSvg({
@@ -1328,20 +1385,20 @@ function renderChartPanel() {
         className: markoutSeriesClass(horizons[index]),
         values: chartValues(points, point => point.markouts[index]),
       })),
-      ariaLabel: "Cumulative markout net of fees by horizon over this run",
+      ariaLabel: escapeHtml(tr("chart.markoutAria", "Cumulative markout net of fees by horizon over this run")),
     })
-    : `<div class="chart-empty">This strategy reports no markouts.</div>`;
+    : `<div class="chart-empty">${escapeHtml(tr("chart.noMarkouts", "This strategy reports no markouts."))}</div>`;
   const legend = horizons.map((seconds, index) => `<span class="chart-legend-item">
       <span class="chart-swatch ${markoutSeriesClass(seconds)}"></span>${escapeHtml(markoutHorizonLabel(seconds))}
       <span class="chart-legend-value">${escapeHtml(formatChartValue(latest.markouts[index]))}</span>
     </span>`).join("");
   els.chartBody.innerHTML = `
     <div class="chart-block">
-      <div class="chart-heading"><span>PnL</span><span class="chart-legend-value">${escapeHtml(formatChartValue(latest.pnl))}</span><span class="muted">since ${escapeHtml(since)}</span></div>
+      <div class="chart-heading"><span>${escapeHtml(tr("chart.pnl", "PnL"))}</span><span class="chart-legend-value">${escapeHtml(formatChartValue(latest.pnl))}</span><span class="muted">${escapeHtml(tr("chart.since", `since ${since}`, { time: since }))}</span></div>
       ${pnlSvg}
     </div>
     <div class="chart-block">
-      <div class="chart-heading"><span>Cumulative markout, net of fees</span><div class="chart-legend">${legend}</div></div>
+      <div class="chart-heading"><span>${escapeHtml(tr("chart.markoutHeading", "Cumulative markout, net of fees"))}</span><div class="chart-legend">${legend}</div></div>
       ${markoutSvg}
     </div>
     <div class="chart-tooltip" hidden></div>`;
@@ -1368,8 +1425,11 @@ function renderChartHoverLayer() {
   }
   if (!tooltip) return;
   tooltip.innerHTML = `<div class="chart-tooltip-time">${escapeHtml(formatLogTime(point.timestamp_ns).slice(0, 8))}</div>
-    <div class="chart-tooltip-row"><span>PnL</span><span>${escapeHtml(formatChartValue(point.pnl))}</span></div>
-    ${horizons.map((seconds, i) => `<div class="chart-tooltip-row"><span><span class="chart-swatch ${markoutSeriesClass(seconds)}"></span>MO ${escapeHtml(markoutHorizonLabel(seconds))}</span><span>${escapeHtml(formatChartValue(point.markouts[i]))}</span></div>`).join("")}`;
+    <div class="chart-tooltip-row"><span>${escapeHtml(tr("chart.pnl", "PnL"))}</span><span>${escapeHtml(formatChartValue(point.pnl))}</span></div>
+    ${horizons.map((seconds, i) => {
+      const horizon = markoutHorizonLabel(seconds);
+      return `<div class="chart-tooltip-row"><span><span class="chart-swatch ${markoutSeriesClass(seconds)}"></span>${escapeHtml(tr("chart.moLabel", `MO ${horizon}`, { horizon }))}</span><span>${escapeHtml(formatChartValue(point.markouts[i]))}</span></div>`;
+    }).join("")}`;
   tooltip.hidden = false;
   const box = els.chartBody.getBoundingClientRect();
   const x = chartHover.clientX - box.left;
@@ -1430,15 +1490,18 @@ function applyStrategyLog(update) {
 function renderLog() {
   updatePanelVisibility();
   if (!logStrategyId) {
-    els.logTitle.textContent = "Log";
+    els.logTitle.textContent = tr("log.title", "Log");
     els.logBody.innerHTML = "";
     return;
   }
-  els.logTitle.textContent = `Log · ${logStrategyId}`;
+  els.logTitle.textContent = tr("log.titleWithId", `Log · ${logStrategyId}`, { id: logStrategyId });
   const shown = logLines.filter(logLineVisible);
+  const emptyText = els.logErrorsOnly.checked
+    ? tr("log.emptyErrors", `No errors yet for ${logStrategyId}`, { id: logStrategyId })
+    : tr("log.emptyLines", `No log lines yet for ${logStrategyId}`, { id: logStrategyId });
   els.logBody.innerHTML = shown.length > 0
     ? shown.map(renderLogLine).join("")
-    : `<div class="log-empty">No ${els.logErrorsOnly.checked ? "errors" : "log lines"} yet for ${escapeHtml(logStrategyId)}</div>`;
+    : `<div class="log-empty">${escapeHtml(emptyText)}</div>`;
   if (els.logFollow.checked) scrollLogToEnd();
 }
 
@@ -1505,34 +1568,23 @@ function strategyTelemetryStatus(strategy) {
     return {
       label: "Unknown",
       className: "telemetry-unknown",
-      ageLabel: "unknown",
-      title: "No strategy telemetry receive time",
+      ageLabel: tr("time.unknown", "unknown"),
+      title: tr("telemetry.noReceiveTime", "No strategy telemetry receive time"),
     };
   }
   const ageMs = Math.max(0, currentViewerUnixMs() - received);
-  const ageLabel = ageMs < 1000 ? "just now" : `${formatDuration(ageMs)} ago`;
+  const duration = formatDuration(ageMs);
+  const ageLabel = ageMs < 1000
+    ? tr("time.justNow", "just now")
+    : tr("time.ago", `${duration} ago`, { duration });
+  const title = tr("telemetry.receivedAgo", `Strategy telemetry received ${ageLabel}`, { age: ageLabel });
   if (ageMs <= STRATEGY_STALE_MS) {
-    return {
-      label: "Online",
-      className: "telemetry-online",
-      ageLabel,
-      title: `Strategy telemetry received ${ageLabel}`,
-    };
+    return { label: "Online", className: "telemetry-online", ageLabel, title };
   }
   if (ageMs <= STRATEGY_OFFLINE_MS) {
-    return {
-      label: "Stale",
-      className: "telemetry-stale",
-      ageLabel,
-      title: `Strategy telemetry received ${ageLabel}`,
-    };
+    return { label: "Stale", className: "telemetry-stale", ageLabel, title };
   }
-  return {
-    label: "Offline",
-    className: "telemetry-offline",
-    ageLabel,
-    title: `Strategy telemetry received ${ageLabel}`,
-  };
+  return { label: "Offline", className: "telemetry-offline", ageLabel, title };
 }
 
 function currentViewerUnixMs() {
@@ -1615,7 +1667,12 @@ async function sendStrategyControl(strategyId, payload) {
       strategies.set(body.status.strategy_id, body.status);
     }
     if (!response.ok || !body.accepted) {
-      window.alert(body.message || "strategy control rejected");
+      const i18nCtrl = typeof window !== "undefined" ? window.MonteI18n : null;
+      const rawMsg = body.message || "";
+      const alertMsg = rawMsg
+        ? (i18nCtrl ? i18nCtrl.translateStatusMessage(rawMsg) : rawMsg)
+        : (i18nCtrl ? i18nCtrl.t("alert.controlRejected") : "strategy control rejected");
+      window.alert(alertMsg);
     } else {
       clearStrategyDraftDirtyFields(strategyId, appliedFields);
       if (body.status) {
@@ -1661,7 +1718,10 @@ function clearStrategyDraftDirtyFields(strategyId, fields) {
 
 function renderStatus() {
   const label = latestStatus.connection || "unknown";
-  els.statusText.textContent = `${label}: ${latestStatus.message || ""}`;
+  const i18n = typeof window !== "undefined" ? window.MonteI18n : null;
+  const connText = i18n ? i18n.translateConnection(label) : label;
+  const msgText = i18n ? i18n.translateStatusMessage(latestStatus.message || "") : (latestStatus.message || "");
+  els.statusText.textContent = `${connText}: ${msgText}`;
   els.statusDot.classList.toggle("connected", label === "connected");
 }
 
@@ -1703,7 +1763,7 @@ function renderStrategySelector(instrument) {
   const opts = matching.map(s =>
     `<option value="${escapeHtml(s.strategy_id)}"${s.strategy_id === chosen ? " selected" : ""}>${escapeHtml(strategyDisplayName(s.strategy_id))}</option>`
   ).join("");
-  return `<select class="market-strat-select" data-instrument="${escapeHtml(instrument)}" title="Select strategy for fair value &amp; orders">${opts}</select>`;
+  return `<select class="market-strat-select" data-instrument="${escapeHtml(instrument)}" title="${escapeHtml(tr("ladder.selectStrategyTitle", "Select strategy for fair value & orders"))}">${opts}</select>`;
 }
 
 function renderLadders() {
@@ -1721,7 +1781,7 @@ function renderLadders() {
   els.ladders.classList.toggle("ladders-grid", marketView === "grid" && instruments.length > 0);
   if (instruments.length === 0) {
     if (!emptyLaddersRendered) {
-      els.ladders.innerHTML = `<div class="empty">0 ladders</div>`;
+      els.ladders.innerHTML = `<div class="empty">${escapeHtml(tr("ladders.empty", "0 ladders"))}</div>`;
       emptyLaddersRendered = true;
       ladderMotion.states.clear();
       ladderMotion.tradeStates.clear();
@@ -1754,8 +1814,9 @@ function renderGridTile(instrument) {
     const bps = ((fv - mid) / mid) * 10000;
     dMidHtml = `<span class="grid-tile-meta ${bps >= 0 ? "pos" : "neg"}">Δ ${bps >= 0 ? "+" : ""}${bps.toFixed(1)}b</span>`;
   }
+  const removeLabel = escapeHtml(tr("ladder.remove", "Remove"));
   return `<section class="grid-tile" data-instrument="${escapeHtml(instrument)}">
-    <div class="grid-tile-header ladder-drag-handle" title="Drag to reorder">
+    <div class="grid-tile-header ladder-drag-handle" title="${escapeHtml(tr("ladder.dragToReorder", "Drag to reorder"))}">
       <div class="grid-tile-title">
         <span class="instrument">${escapeHtml(instrument)}</span>
         ${spr ? `<span class="grid-tile-meta">${escapeHtml(spr)}</span>` : ""}
@@ -1763,7 +1824,7 @@ function renderGridTile(instrument) {
       </div>
       <div class="ladder-header-actions">
         ${renderStrategySelector(instrument)}
-        <button class="remove" type="button" data-instrument="${escapeHtml(instrument)}" title="Remove" aria-label="Remove">×</button>
+        <button class="remove" type="button" data-instrument="${escapeHtml(instrument)}" title="${removeLabel}" aria-label="${removeLabel}">×</button>
       </div>
     </div>
     <div class="ladder-chart-wrap" data-chart-instrument="${escapeHtml(instrument)}" data-aligned="0">
@@ -1845,8 +1906,8 @@ function renderLadder(instrument) {
   const channel = (feed.channel || "").trim();
   const meta = [
     channel && channel.toLowerCase() !== "default" ? channel : null,
-    book?.publisher_sequence != null ? `seq ${book.publisher_sequence}` : null,
-    book?.mid != null ? `mid ${formatPrice(book.mid)}` : null,
+    book?.publisher_sequence != null ? tr("ladder.seqPrefix", `seq ${book.publisher_sequence}`, { seq: book.publisher_sequence }) : null,
+    book?.mid != null ? tr("ladder.midPrefix", `mid ${formatPrice(book.mid)}`, { price: formatPrice(book.mid) }) : null,
     book?.spread_bps != null ? `${formatNumber(book.spread_bps, 2)} bps` : null,
   ].filter(Boolean).join(" · ");
   // Until a snapshot arrives the ladder holds only what was published since
@@ -1859,7 +1920,7 @@ function renderLadder(instrument) {
   const density = LADDER_DENSITIES[densityIdx];
   const body = book
     ? renderBookRows(book, orderLevels, instrument, { contiguousTicks: expanded, rowPx: density.rowPx })
-    : `<div class="waiting">waiting for data</div>`;
+    : `<div class="waiting">${escapeHtml(tr("ladder.waitingForData", "waiting for data"))}</div>`;
   const innerBody = expanded
     ? `<div class="ladder-body-split" style="--level-height:${density.rowPx}px;--ladder-font-size:${density.fontPx}px">
         <div class="ladder-chart-pane">
@@ -1872,24 +1933,25 @@ function renderLadder(instrument) {
       </div>`
     : body;
   const zoomControls = expanded
-    ? `<div class="ladder-zoom-group" role="group" aria-label="Ladder row density">
-        <button class="ladder-zoom-btn" type="button" data-ladder-zoom="1" data-instrument="${escapeHtml(instrument)}"${densityIdx >= LADDER_DENSITIES.length - 1 ? " disabled" : ""} title="Shrink rows to show more ticks">−</button>
-        <button class="ladder-zoom-btn" type="button" data-ladder-zoom="-1" data-instrument="${escapeHtml(instrument)}"${densityIdx <= 0 ? " disabled" : ""} title="Enlarge rows to show fewer ticks">+</button>
+    ? `<div class="ladder-zoom-group" role="group" aria-label="${escapeHtml(tr("ladder.densityAria", "Ladder row density"))}">
+        <button class="ladder-zoom-btn" type="button" data-ladder-zoom="1" data-instrument="${escapeHtml(instrument)}"${densityIdx >= LADDER_DENSITIES.length - 1 ? " disabled" : ""} title="${escapeHtml(tr("ladder.shrinkRows", "Shrink rows to show more ticks"))}">−</button>
+        <button class="ladder-zoom-btn" type="button" data-ladder-zoom="-1" data-instrument="${escapeHtml(instrument)}"${densityIdx <= 0 ? " disabled" : ""} title="${escapeHtml(tr("ladder.enlargeRows", "Enlarge rows to show fewer ticks"))}">+</button>
       </div>`
     : "";
+  const removeLadderLabel = escapeHtml(tr("ladder.removeLadder", "Remove ladder"));
   return `<section class="ladder${unseeded ? " unseeded" : ""}${expanded ? " expanded" : ""}" data-instrument="${escapeHtml(instrument)}">
     <div class="ladder-header">
-      <div class="instrument ladder-drag-handle" title="Drag to reorder ladders">${escapeHtml(instrument)}</div>
+      <div class="instrument ladder-drag-handle" title="${escapeHtml(tr("ladder.dragToReorderLadders", "Drag to reorder ladders"))}">${escapeHtml(instrument)}</div>
       <div class="ladder-header-actions">
         ${expanded ? renderStrategySelector(instrument) : ""}
         ${zoomControls}
-        <button class="ladder-expand-btn${expanded ? " active" : ""}" type="button" data-expand-ladder="${escapeHtml(instrument)}" aria-pressed="${expanded}" title="${expanded ? "Hide chart" : "Show live price &amp; order-lifetime chart"}">Chart</button>
-        <button class="remove" type="button" data-instrument="${escapeHtml(instrument)}" title="Remove ladder" aria-label="Remove ladder">×</button>
+        <button class="ladder-expand-btn${expanded ? " active" : ""}" type="button" data-expand-ladder="${escapeHtml(instrument)}" aria-pressed="${expanded}" title="${escapeHtml(expanded ? tr("ladder.hideChart", "Hide chart") : tr("ladder.showChart", "Show live price & order-lifetime chart"))}">${escapeHtml(tr("ladder.chartBtn", "Chart"))}</button>
+        <button class="remove" type="button" data-instrument="${escapeHtml(instrument)}" title="${removeLadderLabel}" aria-label="${removeLadderLabel}">×</button>
       </div>
       <div class="ladder-meta">${escapeHtml(meta || feed.feed_id || "")}</div>
       ${renderOrderTotals(orderLevels, fairValue)}
     </div>
-    ${unseeded ? `<div class="unseeded-note">not seeded &middot; waiting for a snapshot</div>` : ""}
+    ${unseeded ? `<div class="unseeded-note">${escapeHtml(tr("ladder.unseededNote", "not seeded · waiting for a snapshot"))}</div>` : ""}
     ${innerBody}
   </section>`;
 }
@@ -1903,17 +1965,18 @@ function renderLadderFairValue(instrument) {
   for (const actor of matching[0].actors || []) {
     if (canonicalInstrument(actor.instrument) !== canonical) continue;
     const value = finiteOrNull(actor.fair_value_number);
-    const label = actor.fair_value_is_valid && value !== null ? formatPrice(value) : "invalid";
+    const label = actor.fair_value_is_valid && value !== null ? formatPrice(value) : tr("common.invalid", "invalid");
     const actors = actorsByLabel.get(label) || [];
     actors.push(actor.actor_id);
     actorsByLabel.set(label, actors);
   }
   return Array.from(actorsByLabel, ([label, actors]) =>
-    `<span class="ladder-fair-value" title="${escapeHtml(actors.join(", "))} fair value">${escapeHtml(label)}</span>`
+    `<span class="ladder-fair-value" title="${escapeHtml(tr("ladder.fairValueTitle", `${actors.join(", ")} fair value`, { actors: actors.join(", ") }))}">${escapeHtml(label)}</span>`
   ).join("");
 }
 
 function renderOrderTotals(orderLevels, fairValue = "") {
+  const i18n = typeof window !== "undefined" ? window.MonteI18n : null;
   const totals = { buy: { count: 0, quantity: 0 }, sell: { count: 0, quantity: 0 } };
   for (const [key, level] of orderLevels) {
     const total = totals[key.split("|")[0]];
@@ -1921,9 +1984,18 @@ function renderOrderTotals(orderLevels, fairValue = "") {
     total.count += level.count;
     total.quantity += level.quantity;
   }
-  return `<div class="ladder-order-totals" title="Open strategy orders across all price levels; quantities are remaining base-asset amounts. Includes submitted orders and pending cancels.">
-    <span class="bid-order-total" aria-label="Bids">${totals.buy.count} ord ${escapeHtml(formatQuantity(totals.buy.quantity))} qty</span>
-    <span class="ask-order-total" aria-label="Offers">${totals.sell.count} ord ${escapeHtml(formatQuantity(totals.sell.quantity))} qty</span>
+  const title = i18n ? i18n.t("ladder.orderTotalsTitle") : "Open strategy orders across all price levels; quantities are remaining base-asset amounts. Includes submitted orders and pending cancels.";
+  const bidsAria = i18n ? i18n.t("ladder.bidsAria") : "Bids";
+  const offersAria = i18n ? i18n.t("ladder.offersAria") : "Offers";
+  const buyText = i18n
+    ? i18n.t("ladder.orderTotal", { count: totals.buy.count, qty: formatQuantity(totals.buy.quantity) })
+    : `${totals.buy.count} ord ${formatQuantity(totals.buy.quantity)} qty`;
+  const sellText = i18n
+    ? i18n.t("ladder.orderTotal", { count: totals.sell.count, qty: formatQuantity(totals.sell.quantity) })
+    : `${totals.sell.count} ord ${formatQuantity(totals.sell.quantity)} qty`;
+  return `<div class="ladder-order-totals" title="${escapeHtml(title)}">
+    <span class="bid-order-total" aria-label="${escapeHtml(bidsAria)}">${escapeHtml(buyText)}</span>
+    <span class="ask-order-total" aria-label="${escapeHtml(offersAria)}">${escapeHtml(sellText)}</span>
     ${fairValue}
   </div>`;
 }
@@ -1996,9 +2068,12 @@ function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks 
       : normalRows;
     upper = layout.upper;
     lower = layout.lower;
+    const i18nRange = typeof window !== "undefined" ? window.MonteI18n : null;
     rangeNote = layout.outsideAsk != null
-      ? ` · ask ${formatPrice(layout.outsideAsk)} ↑`
-      : layout.outsideBid != null ? ` · bid ${formatPrice(layout.outsideBid)} ↓` : "";
+      ? (i18nRange ? i18nRange.t("ladder.outsideAsk", { price: formatPrice(layout.outsideAsk) }) : ` · ask ${formatPrice(layout.outsideAsk)} ↑`)
+      : layout.outsideBid != null
+        ? (i18nRange ? i18nRange.t("ladder.outsideBid", { price: formatPrice(layout.outsideBid) }) : ` · bid ${formatPrice(layout.outsideBid)} ↓`)
+        : "";
   }
 
   const shownPrices = new Set([...upper, ...spreadTicks, ...lower].map(level => formatPrice(level.price)));
@@ -2026,9 +2101,11 @@ function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks 
   const hasSpreadFills = hasOrders && spreadFills.length > 0;
   const totalCols = hasOrders ? 5 : 4;
   const midLabelColspan = spreadTrades ? 2 : hasSpreadFills ? 3 : totalCols;
+  const i18nBook = typeof window !== "undefined" ? window.MonteI18n : null;
+  const spreadRowTitle = i18nBook ? i18nBook.t("ladder.spreadRowTitle") : "Trades and fills inside the spread";
   const spreadRow = omitSpreadRow
     ? spreadTicks.map(row).join("")
-    : `<tr class="spread-row mid-row" title="Trades and fills inside the spread">
+    : `<tr class="spread-row mid-row" title="${escapeHtml(spreadRowTitle)}">
     <td colspan="${midLabelColspan}" class="mid-label" title="${escapeHtml(midLabel(book) + rangeNote)}"><span class="mid-label-text">${midLabel(book)}${escapeHtml(rangeNote)}</span></td>
     ${spreadTrades ? `<td class="trades">${renderTradeLevel(spreadTrades)}</td>` : ""}
     ${hasOrders && (spreadTrades || hasSpreadFills) ? `<td class="orders">${spreadFills.map(level => renderOrderLevel(level, orderFractionDigits)).join("")}</td>` : ""}
@@ -2037,8 +2114,14 @@ function renderBookRows(book, orderLevels, instrument = null, { contiguousTicks 
   const spacerRow = `<tr class="spacer-row" aria-hidden="true"><td colspan="${totalCols}">&nbsp;</td></tr>`;
   const upperSpacers = spacerRow.repeat(Math.max(0, depth - upper.length));
   const lowerSpacers = spacerRow.repeat(Math.max(0, depth - lower.length));
+  const thPrice = escapeHtml(i18nBook ? i18nBook.t("ladder.colPrice") : "Price");
+  const thQty = escapeHtml(i18nBook ? i18nBook.t("ladder.colQty") : "Qty");
+  const thTrades = escapeHtml(i18nBook ? i18nBook.t("ladder.colTrades") : "Trades");
+  const thTradesTitle = escapeHtml(i18nBook ? i18nBook.t("ladder.colTradesTitle", { seconds: TRADE_FADE_MS / 1000 }) : `Market trades at each price in the last ${TRADE_FADE_MS / 1000} seconds, buys in blue and sells in orange; each trade adds to its side's total and restarts its fade, and a trade on the other side replaces it. Trades inside the spread share the midpoint row.`);
+  const thOrders = escapeHtml(i18nBook ? i18nBook.t("ladder.colOrders") : "Orders");
+  const thDepth = escapeHtml(i18nBook ? i18nBook.t("ladder.colDepth") : "Depth");
   return `<div class="book-scroll"><table class="book-table${hasOrders ? " has-orders" : ""}" style="--price-stack-width:${priceCharacters}ch">
-    <thead><tr><th class="price">Price</th><th class="qty">Qty</th><th class="trades" title="Market trades at each price in the last ${TRADE_FADE_MS / 1000} seconds, buys in blue and sells in orange; each trade adds to its side's total and restarts its fade, and a trade on the other side replaces it. Trades inside the spread share the midpoint row.">Trades</th>${hasOrders ? `<th class="orders">Orders</th>` : ""}<th class="depth">Depth</th></tr></thead>
+    <thead><tr><th class="price">${thPrice}</th><th class="qty">${thQty}</th><th class="trades" title="${thTradesTitle}">${thTrades}</th>${hasOrders ? `<th class="orders">${thOrders}</th>` : ""}<th class="depth">${thDepth}</th></tr></thead>
     <tbody>
       ${upperSpacers}${upper.map(row).join("")}
       ${spreadRow}
@@ -2092,7 +2175,7 @@ function renderLevel(level, maxQty, qtyFractionDigits, priceFractionDigits, orde
   const trade = tradeLevels.get(formatPrice(level.price));
   return `<tr class="${level.cls}" data-price="${escapeHtml(String(level.price))}">
     <td class="price${level.priceSide ? ` ${level.priceSide}` : ""}"><span class="price-stack"><span class="price-stack-value">${renderAlignedNumber(formatPrice(level.price), priceFractionDigits)}</span></span></td>
-    <td class="qty${level.stale ? " remembered-qty" : ""}"${level.stale ? ' title="Last known quantity; outside the current update range"' : ""}>${level.cls.startsWith("emptied-row") ? "" : renderAlignedNumber(formatQuantity(level.quantity), qtyFractionDigits)}</td>
+    <td class="qty${level.stale ? " remembered-qty" : ""}"${level.stale ? ` title="${escapeHtml(typeof window !== "undefined" && window.MonteI18n ? window.MonteI18n.t("ladder.rememberedQtyTitle") : "Last known quantity; outside the current update range")}"` : ""}>${level.cls.startsWith("emptied-row") ? "" : renderAlignedNumber(formatQuantity(level.quantity), qtyFractionDigits)}</td>
     <td class="trades">${trade ? renderTradeLevel(trade) : ""}</td>
     ${hasOrders ? `<td class="orders">${orders.map(order => renderOrderLevel(order, orderFractionDigits)).join("")}</td>` : ""}
     <td class="depth"><span class="bar" style="width:${width}%"></span></td>
@@ -2153,7 +2236,11 @@ function renderTradeLevel(trade) {
   // A negative delay starts the fade where it is, so re-rendering a snapshot
   // does not restart it. Totals sit flush right rather than aligned on the
   // decimal point: a few at a time, they read better without the gaps.
-  const count = `${trade.count} ${trade.side}${trade.count === 1 ? "" : "s"}`;
+  const i18nTrade = typeof window !== "undefined" ? window.MonteI18n : null;
+  const countKey = trade.side === "buy"
+    ? (trade.count === 1 ? "ladder.tradeCountBuyOne" : "ladder.tradeCountBuyMany")
+    : (trade.count === 1 ? "ladder.tradeCountSellOne" : "ladder.tradeCountSellMany");
+  const count = i18nTrade ? i18nTrade.t(countKey, { count: trade.count }) : `${trade.count} ${trade.side}${trade.count === 1 ? "" : "s"}`;
   return `<span class="trade-qty trade-${trade.side}" style="animation-delay:-${Math.round(trade.age)}ms" title="${escapeHtml(count)}">${escapeHtml(formatQuantity(trade.quantity))}</span>`;
 }
 
@@ -2246,22 +2333,27 @@ function renderOrderLevel(order, fractionDigits) {
 
 function renderOrderState(state, bucket, fractionDigits) {
   if (!bucket || (bucket.quantity <= 0 && !(bucket.filledQuantity > 0))) return "";
+  const i18nOrder = typeof window !== "undefined" ? window.MonteI18n : null;
   const quantity = renderAlignedNumber(formatQuantity(bucket.quantity), fractionDigits);
   const label = orderStateLabel(state);
+  const filledTitle = escapeHtml(i18nOrder ? i18nOrder.t("ladder.filledQtyTitle") : "Filled quantity");
+  const remainingTitle = escapeHtml(i18nOrder ? i18nOrder.t("ladder.remainingQtyTitle") : "Remaining quantity");
+  const pendingCancelAria = escapeHtml(i18nOrder ? i18nOrder.t("ladder.pendingCancelAria") : "Pending cancel");
   const filled = bucket.filledQuantity > 0
-    ? `<span class="order-fill-separator" aria-hidden="true">/</span><span class="order-filled-qty" title="Filled quantity">${renderAlignedNumber(formatQuantity(bucket.filledQuantity), fractionDigits)}</span>`
+    ? `<span class="order-fill-separator" aria-hidden="true">/</span><span class="order-filled-qty" title="${filledTitle}">${renderAlignedNumber(formatQuantity(bucket.filledQuantity), fractionDigits)}</span>`
     : "";
   const cancelMark = state === "pending_cancel"
-    ? `<span class="order-cancel-box" aria-label="Pending cancel">C</span>`
+    ? `<span class="order-cancel-box" aria-label="${pendingCancelAria}">C</span>`
     : "";
-  return `<span class="order-entry order-${state.replace("_", "-")}" title="${escapeHtml(label)}">${cancelMark}<span class="order-qty" title="Remaining quantity">${quantity}</span>${filled}</span>`;
+  return `<span class="order-entry order-${state.replace("_", "-")}" title="${escapeHtml(label)}">${cancelMark}<span class="order-qty" title="${remainingTitle}">${quantity}</span>${filled}</span>`;
 }
 
 function orderStateLabel(state) {
-  if (state === "filled") return "Fully filled";
-  if (state === "submitted") return "Submitted, waiting for acknowledgement";
-  if (state === "pending_cancel") return "Pending cancel acknowledgement";
-  return "Submit acknowledged";
+  const i18nOrder = typeof window !== "undefined" ? window.MonteI18n : null;
+  if (state === "filled") return i18nOrder ? i18nOrder.t("ladder.orderStateFilled") : "Fully filled";
+  if (state === "submitted") return i18nOrder ? i18nOrder.t("ladder.orderStateSubmitted") : "Submitted, waiting for acknowledgement";
+  if (state === "pending_cancel") return i18nOrder ? i18nOrder.t("ladder.orderStatePendingCancel") : "Pending cancel acknowledgement";
+  return i18nOrder ? i18nOrder.t("ladder.orderStateResting") : "Submit acknowledged";
 }
 
 function orderKey(side, price) {
@@ -2269,10 +2361,13 @@ function orderKey(side, price) {
 }
 
 function midLabel(book) {
+  const i18nMid = typeof window !== "undefined" ? window.MonteI18n : null;
   const parts = [];
-  if (book.mid != null) parts.push(`mid ${formatPrice(book.mid)}`);
+  if (book.mid != null) {
+    parts.push(i18nMid ? i18nMid.t("ladder.midPrefix", { price: formatPrice(book.mid) }) : `mid ${formatPrice(book.mid)}`);
+  }
   if (book.spread_bps != null) parts.push(`${formatNumber(book.spread_bps, 2)} bps`);
-  return escapeHtml(parts.join(" · ") || "spread");
+  return escapeHtml(parts.join(" · ") || (i18nMid ? i18nMid.t("ladder.spreadFallback") : "spread"));
 }
 
 function formatPrice(value) {
@@ -2300,13 +2395,14 @@ function formatRounded(value) {
 }
 
 function formatDuration(ms) {
+  const i18nDur = typeof window !== "undefined" ? window.MonteI18n : null;
   const seconds = Math.max(0, Math.floor(Number(ms) / 1000));
-  if (seconds <= 0) return "now";
-  if (seconds < 60) return `${seconds}s`;
+  if (seconds <= 0) return i18nDur ? i18nDur.t("time.now") : "now";
+  if (seconds < 60) return i18nDur ? i18nDur.t("time.sec", { n: seconds }) : `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 60) return i18nDur ? i18nDur.t("time.min", { n: minutes }) : `${minutes}m`;
   const hours = Math.floor(minutes / 60);
-  return `${hours}h`;
+  return i18nDur ? i18nDur.t("time.hour", { n: hours }) : `${hours}h`;
 }
 
 function formatNumber(value, decimals) {
@@ -2461,6 +2557,12 @@ function syncLadderSubscriptions() {
   };
 }
 syncLadderSubscriptions();
+if (typeof window !== "undefined" && window.MonteI18n) {
+  window.MonteI18n.applyDom(document);
+  applyTheme(document.documentElement.dataset.theme === "light" ? "light" : "dark");
+  updateStrategiesTooltip();
+  updateMarketsTooltip();
+}
 updatePanelVisibility();
 render();
 renderLog();

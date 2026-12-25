@@ -12,6 +12,7 @@
   <link rel="manifest" href="/site.webmanifest">
   <link rel="stylesheet" href="/styles.css?v=readable-numbers-1">
   <link rel="stylesheet" href="/market-filters.css?v=1">
+  <script src="/i18n.js?v=1"></script>
   <script src="/market-filters.js?v=3"></script>
   <script src="/config.js"></script>
   <script type="module" src="/main.js?v=readable-numbers-1"></script>
@@ -22,16 +23,17 @@
   <form class="add-form" id="add-form">
     <input id="instrument-input" list="feed-options" autocomplete="off" placeholder="KURU2.MONUSDC">
     <datalist id="feed-options"></datalist>
-    <button type="submit" title="Add ladder" aria-label="Add ladder">+</button>
+    <button type="submit" title="Add ladder" aria-label="Add ladder" data-i18n-title="header.addLadder" data-i18n-aria-label="header.addLadder">+</button>
   </form>
-  <label class="levels-control" title="Max book levels">
-    Levels
-    <input class="levels-input" id="levels-input" type="number" min="1" max="200" step="1" inputmode="numeric" aria-label="Max book levels">
+  <label class="levels-control" title="Max book levels" data-i18n-title="header.maxLevels">
+    <span data-i18n="header.levels">Levels</span>
+    <input class="levels-input" id="levels-input" type="number" min="1" max="200" step="1" inputmode="numeric" aria-label="Max book levels" data-i18n-aria-label="header.maxLevels">
   </label>
   <div class="status">
     <span class="status-dot" id="status-dot"></span>
-    <span id="status-text">starting</span>
-    <button class="theme-toggle" id="theme-toggle" title="Toggle dark mode" aria-label="Toggle dark mode">◐</button>
+    <span id="status-text" data-i18n="status.starting">starting</span>
+    <button class="theme-toggle" id="theme-toggle" title="Toggle dark mode" aria-label="Toggle dark mode" data-i18n-title="header.toggleTheme" data-i18n-aria-label="header.toggleTheme">◐</button>
+    <button type="button" class="lang-toggle" id="lang-toggle" title="Switch to Chinese (中文)" aria-label="Switch to Chinese (中文)">中文</button>
   </div>
 </header>
 <main>

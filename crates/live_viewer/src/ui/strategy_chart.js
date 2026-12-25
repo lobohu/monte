@@ -9,7 +9,11 @@ const CHART_TIME_STEPS_MS = [1, 2, 5, 10, 15, 30, 60, 120, 180, 360, 720, 1440]
   .map(minutes => minutes * 60 * 1000);
 
 function markoutHorizonLabel(seconds) {
-  return Number(seconds) === 0 ? "fill" : `${seconds}s`;
+  const n = Number(seconds);
+  if (typeof window !== "undefined" && window.MonteI18n) {
+    return n === 0 ? window.MonteI18n.t("chart.horizonFill") : window.MonteI18n.t("chart.horizonSec", { seconds: n });
+  }
+  return n === 0 ? "fill" : `${seconds}s`;
 }
 
 /// One `{t, v}` per point, `t` in ms; `v` is null where the value is unknown,
@@ -561,7 +565,8 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
     if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {
       ctx.font = `11px ${colors.mono}`;
       ctx.fillStyle = colors.muted;
-      ctx.fillText("collecting live ticks...", pad.left + 8, pad.top + 20);
+      const waitingText = typeof window !== "undefined" && window.MonteI18n ? window.MonteI18n.t("chart.collectingTicks") : "collecting live ticks...";
+      ctx.fillText(waitingText, pad.left + 8, pad.top + 20);
       ctx.restore();
       return;
     }
@@ -753,22 +758,24 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
       if (diff < bestDiff) { bestDiff = diff; nearest = samples[i]; }
     }
     if (nearest && tooltipEl) {
+      const tipT = (key, fallback) => (typeof window !== "undefined" && window.MonteI18n ? window.MonteI18n.t(key) : fallback);
       const lines = [new Date(nearest.t).toTimeString().slice(0, 8)];
-      if (nearest.ask != null) lines.push(`Ask: ${formatPrice(nearest.ask)}`);
+      if (nearest.ask != null) lines.push(`${tipT("chart.tipAsk", "Ask")}: ${formatPrice(nearest.ask)}`);
       if (nearest.bid != null) {
         const spr = nearest.ask != null && nearest.bid > 0
           ? ` (${(((nearest.ask - nearest.bid) / ((nearest.ask + nearest.bid) / 2)) * 10000).toFixed(1)} bps)`
           : "";
-        lines.push(`Bid: ${formatPrice(nearest.bid)}${spr}`);
+        lines.push(`${tipT("chart.tipBid", "Bid")}: ${formatPrice(nearest.bid)}${spr}`);
       }
       if (stratId) {
         const fv = nearest.fvs[stratId];
+        const fvLabel = tipT("chart.tipFv", "FV ");
         if (fv != null && nearest.bid != null && nearest.ask != null) {
           const mid = (nearest.bid + nearest.ask) / 2;
           const dMid = mid > 0 ? ((fv - mid) / mid) * 10000 : 0;
-          lines.push(`FV : ${formatPrice(fv)} (${dMid >= 0 ? "+" : ""}${dMid.toFixed(1)} bps)`);
+          lines.push(`${fvLabel}: ${formatPrice(fv)} (${dMid >= 0 ? "+" : ""}${dMid.toFixed(1)} bps)`);
         } else {
-          lines.push(`FV : ${fv != null ? formatPrice(fv) : "invalid"}`);
+          lines.push(`${fvLabel}: ${fv != null ? formatPrice(fv) : tipT("common.invalid", "invalid")}`);
         }
       }
       if (showOrders && orderStore) {
@@ -776,14 +783,14 @@ function drawMarketCanvas(canvas, tooltipEl, opts) {
           o => o.startMs <= nearest.t && (o.endMs == null || o.endMs >= nearest.t)
         );
         if (activeAtT.length > 0) {
-          lines.push(`Orders: ${activeAtT.map(o => `${o.side[0].toUpperCase()}@${formatPrice(o.price)}`).join(", ")}`);
+          lines.push(`${tipT("chart.tipOrders", "Orders")}: ${activeAtT.map(o => `${o.side[0].toUpperCase()}@${formatPrice(o.price)}`).join(", ")}`);
         }
       }
       if (fillStore && fillStore.events.length > 0) {
         const tolMs = Math.max(1000, windowMs * 0.015);
         const nearFills = fillStore.events.filter(f => Math.abs(f.t - hoverT) <= tolMs);
         if (nearFills.length > 0) {
-          lines.push(`Fills: ${nearFills.map(f => `${f.side === "buy" ? "▲" : "▼"}${formatQuantity(f.qty)}@${formatPrice(f.price)}`).join(", ")}`);
+          lines.push(`${tipT("chart.tipFills", "Fills")}: ${nearFills.map(f => `${f.side === "buy" ? "▲" : "▼"}${formatQuantity(f.qty)}@${formatPrice(f.price)}`).join(", ")}`);
         }
       }
       tooltipEl.textContent = lines.join("\n");

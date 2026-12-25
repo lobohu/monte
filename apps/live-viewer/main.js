@@ -29,9 +29,27 @@ const els = {
   statusText: document.getElementById("status-text"),
   statusDot: document.getElementById("status-dot"),
   themeToggle: document.getElementById("theme-toggle"),
+  langToggle: document.getElementById("lang-toggle"),
 };
 
+function tr(key, fallback, params) {
+  return typeof window !== "undefined" && window.MonteI18n ? window.MonteI18n.t(key, params) : fallback;
+}
+
 const marketFilters = new window.MarketFilters(els.available);
+
+if (typeof window !== "undefined" && window.MonteI18n) {
+  window.MonteI18n.applyDom(document);
+  if (els.langToggle) {
+    els.langToggle.addEventListener("click", () => {
+      window.MonteI18n.toggleLang();
+      window.MonteI18n.applyDom(document);
+      marketFilters.applyI18n();
+      emptyLaddersRendered = false;
+      render();
+    });
+  }
+}
 
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
@@ -128,7 +146,10 @@ function render() {
 
 function renderStatus() {
   const label = latestStatus.connection || "unknown";
-  els.statusText.textContent = `${label}: ${latestStatus.message || ""}`;
+  const i18n = typeof window !== "undefined" ? window.MonteI18n : null;
+  const connText = i18n ? i18n.translateConnection(label) : label;
+  const msgText = i18n ? i18n.translateStatusMessage(latestStatus.message || "") : (latestStatus.message || "");
+  els.statusText.textContent = `${connText}: ${msgText}`;
   els.statusDot.classList.toggle("connected", label === "connected");
 }
 
@@ -152,7 +173,7 @@ function renderLadders() {
   const instruments = Array.from(ladders);
   if (instruments.length === 0) {
     if (!emptyLaddersRendered) {
-      els.ladders.innerHTML = `<div class="empty">0 ladders</div>`;
+      els.ladders.innerHTML = `<div class="empty">${escapeHtml(tr("ladders.empty", "0 ladders"))}</div>`;
       emptyLaddersRendered = true;
     }
     return;
@@ -177,15 +198,16 @@ function renderLadder(instrument) {
   const channel = (feed.channel || "").trim();
   const meta = [
     channel && channel.toLowerCase() !== "default" ? channel : null,
-    book?.publisher_sequence != null ? `seq ${book.publisher_sequence}` : null,
-    book?.mid != null ? `mid ${formatPrice(book.mid)}` : null,
+    book?.publisher_sequence != null ? tr("ladder.seqPrefix", `seq ${book.publisher_sequence}`, { seq: book.publisher_sequence }) : null,
+    book?.mid != null ? tr("ladder.midPrefix", `mid ${formatPrice(book.mid)}`, { price: formatPrice(book.mid) }) : null,
     book?.spread_bps != null ? `${formatNumber(book.spread_bps, 2)} bps` : null,
   ].filter(Boolean).join(" · ");
-  const body = book ? renderBookRows(book) : `<div class="waiting">waiting for data</div>`;
+  const body = book ? renderBookRows(book) : `<div class="waiting">${escapeHtml(tr("ladder.waitingForData", "waiting for data"))}</div>`;
+  const removeLabel = escapeHtml(tr("ladder.removeLadder", "Remove ladder"));
   return `<section class="ladder">
     <div class="ladder-header">
       <div class="instrument">${escapeHtml(instrument)}</div>
-      <button class="remove" type="button" data-instrument="${escapeHtml(instrument)}" title="Remove ladder" aria-label="Remove ladder">×</button>
+      <button class="remove" type="button" data-instrument="${escapeHtml(instrument)}" title="${removeLabel}" aria-label="${removeLabel}">×</button>
       <div class="ladder-meta">${escapeHtml(meta || feed.feed_id || "")}</div>
     </div>
     ${body}
@@ -204,7 +226,7 @@ function renderBookRows(book) {
   const upperSpacers = spacerRow.repeat(Math.max(0, depth - asks.length));
   const lowerSpacers = spacerRow.repeat(Math.max(0, depth - bids.length));
   return `<div class="book-scroll"><table class="book-table">
-    <thead><tr><th class="qty">Qty</th><th class="price">Price</th><th class="depth">Depth</th></tr></thead>
+    <thead><tr><th class="qty">${escapeHtml(tr("ladder.colQty", "Qty"))}</th><th class="price">${escapeHtml(tr("ladder.colPrice", "Price"))}</th><th class="depth">${escapeHtml(tr("ladder.colDepth", "Depth"))}</th></tr></thead>
     <tbody>
       ${upperSpacers}${asks.map(level => renderLevel(level, maxQty, "ask-row", qtyFractionDigits, priceFractionDigits)).join("")}
       <tr class="mid-row"><td colspan="3">${midLabel(book)}</td></tr>
@@ -224,9 +246,9 @@ function renderLevel(level, maxQty, cls, qtyFractionDigits, priceFractionDigits)
 
 function midLabel(book) {
   const parts = [];
-  if (book.mid != null) parts.push(`mid ${formatPrice(book.mid)}`);
+  if (book.mid != null) parts.push(tr("ladder.midPrefix", `mid ${formatPrice(book.mid)}`, { price: formatPrice(book.mid) }));
   if (book.spread_bps != null) parts.push(`${formatNumber(book.spread_bps, 2)} bps`);
-  return escapeHtml(parts.join(" · ") || "spread");
+  return escapeHtml(parts.join(" · ") || tr("ladder.spreadFallback", "spread"));
 }
 
 function formatPrice(value) {

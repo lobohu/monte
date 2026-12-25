@@ -450,7 +450,10 @@ window.LadderMotion = class LadderMotion {
         arrow.className = `ladder-motion-arrow ladder-motion-${side === 'buy' ? 'up' : 'down'}`;
         arrow.textContent = side === 'buy' ? '↑' : '↓';
         arrow.role = 'img';
-        arrow.ariaLabel = `${side === 'buy' ? 'Buy' : 'Sell'} trade at ${formatPrice(trade.price)}`;
+        const formattedPrice = formatPrice(trade.price);
+        arrow.ariaLabel = typeof window !== 'undefined' && window.MonteI18n
+          ? window.MonteI18n.t(side === 'buy' ? 'ladder.tradeArrowBuy' : 'ladder.tradeArrowSell', {price: formattedPrice})
+          : `${side === 'buy' ? 'Buy' : 'Sell'} trade at ${formattedPrice}`;
         arrow.title = arrow.ariaLabel;
         arrow.style.top = `${top}px`;
         arrow.style.animationDelay = `-${Math.max(0, 2000 - (trade.expires - now))}ms`;

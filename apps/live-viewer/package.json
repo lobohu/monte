@@ -4,6 +4,6 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/write-config.mjs",
-    "test": "node --test tests/*.test.mjs && node --check ../../crates/live_viewer/src/ui/strategy_chart.js && node --check main.js && node --check market-filters.js && node --check scripts/write-config.mjs"
+    "test": "node --test tests/*.test.mjs && node --check ../../crates/live_viewer/src/ui/i18n.js && node --check i18n.js && node --check ../../crates/live_viewer/src/ui/viewer.js && node --check ../../crates/live_viewer/src/ui/strategy_filters.js && node --check ../../crates/live_viewer/src/ui/ladder_motion.js && node --check ../../crates/live_viewer/src/ui/strategy_chart.js && node --check main.js && node --check market-filters.js && node --check scripts/write-config.mjs && node --check tests/mds-preview.mjs"
   }
 }
